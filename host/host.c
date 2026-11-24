@@ -600,6 +600,7 @@ static const char *dest_ip = "192.168.2.3", *demo = "ui", *data_dir = NULL, *sou
 static double seconds = 0, fps = 60, rate_mbps = 90;
 static int trickle = 6, inflight = 2, use_flow = 1, use_scale = 1, use_copy = 1, test_window = 0;
 static int screen_source;
+static uint32_t top_changes, top_reverts;   /* menu-bar row diagnostics, per report */
 static uint32_t dump_frame;             /* --dump-frame N --dump-path P (debug): write frame N as captured */
 static const char *dump_path = "/tmp/g4bridge-host-frame.ppm";
 
@@ -653,6 +654,25 @@ static void *frame_loop(void *arg) {
                 }
                 fclose(f); printf("dumped frame %u\n", cur_frame);
             }
+        }
+        /* diagnostics: the top tile row (menu bar). Changes per second, and how many of
+           those changes went back to a state seen in the last 8 frames (toggling = flicker) */
+        {
+            static uint64_t hist[8][TILES_X]; static int hpos;
+            for (int c = 0; c < TILES_X; c++) {
+                uint64_t h = 1469598103934665603ULL;
+                for (int r = 0; r < TILE; r++) {
+                    const uint8_t *b = (const uint8_t *)(cur + r * FB_W + c * TILE);
+                    for (int k = 0; k < tile_w(c) * 2; k++) h = (h ^ b[k]) * 1099511628211ULL;
+                }
+                uint64_t last = hist[(hpos + 7) % 8][c];
+                if (h != last) {
+                    top_changes++;
+                    for (int k = 0; k < 7; k++) if (hist[(hpos + 8 - 2 - k) % 8][c] == h) { top_reverts++; break; }
+                }
+                hist[hpos][c] = h;
+            }
+            hpos = (hpos + 1) % 8;
         }
         /* motion history vs the previous rendered frame */
         for (int i = 0; i < N_TILES; i++) motion_bits[i] = (uint8_t)((motion_bits[i] << 1) | tile_differs(cur, prev, i));
@@ -731,6 +751,8 @@ static void *frame_loop(void *arg) {
                    st.frames, st.dirty / f, st.s1 / f, st.s2 / f, st.refine / f, st.trickle / f,
                    st.ops / f, st.rows / f, st.enc / 1024.0 / f, stat_bytes / 1e6, st.wait_us / 1000.0,
                    have_feedback ? (int)(cur_frame - client_applied) : -1);
+            printf("      top row: %u tile changes/s, %u back to a recent state\n", top_changes, top_reverts);
+            top_changes = top_reverts = 0;
             next_report = t + 1e6;
             memset(&st, 0, sizeof st); stat_bytes = 0;
         }

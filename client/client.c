@@ -1,27 +1,34 @@
 /* iMac G4 display-bridge client.
  *
- *   client [--seconds N] [--snapshot SECS PATH] [--snapshots N]   (N consecutive frames: PATH, PATH.1, ...)
+ *   client [--input] [--seconds N] [--snapshot SECS PATH] [--snapshots N]
+ *   (--snapshots N: N consecutive frames PATH, PATH.1, ...; --input: forward the iMac's
+ *    keyboard and mouse to the host, off by default)
  *
  * Threads:
  * - Receive (real-time, big socket buffer): reassembles tile chunks into buffers from a
  *   pool and queues, in arrival order: copy ops, completed tiles (by pointer) and
  *   end-of-frame markers. It does no decoding.
- * - Decode (precedence -4, just below the display): applies the queue in order. Copy ops
- *   move rows in tile memory; full-resolution tiles decode straight into their slot;
- *   1/2 and 1/4 tiles decode into the slot's top-left corner and the GPU scales them up.
- *   At each end-of-frame marker it sends PKT_FEEDBACK so the host can pace itself.
+ * - Decode (precedence -4, just below the display): applies the queue in order into the
+ *   BACK copy of tile memory. Copy ops move rows; full-resolution tiles decode straight
+ *   into their slot; 1/2 and 1/4 tiles decode into the slot's top-left corner and the GPU
+ *   scales them up. At each end-of-frame marker it sends PKT_FEEDBACK, then asks the
+ *   display to swap front and back and brings the new back copy up to date.
+ *   Double buffering: the GPU reads the front copy over AGP while it draws, and nothing
+ *   ever writes memory the GPU may be reading, so a half-applied frame (scattered stale
+ *   rows on moving edges, torn tiles) can't be drawn. Earlier attempts (applying copies
+ *   on the display thread, waiting for frames to finish) only made that less likely.
  * - Main/display (normal priority): full-screen CGL on the captured display, synced to
  *   vblank. (As a real-time thread, its vblank wait starved the decoder.) The tile slots
  *   ARE the textures: 12 "atlas" textures of 31 tiles each use client storage +
  *   GL_STORAGE_SHARED_APPLE, so the GPU reads tile memory over AGP when drawing. No
  *   glTexSubImage, so no copy and no waiting for the GPU (the glTexSubImage path, in git
  *   history before Milestone 3, blocked ~13 ms on some frames). Drawn as 345 quads.
- * - Input (event tap, real-time): intercepts the iMac's keyboard and mouse at the session
+ * - Input (only with --input; event tap, real-time): intercepts the iMac's keyboard and mouse at the session
  *   level, swallows them so local apps (Finder, iTunes) don't react, and sends PKT_INPUT
  *   to the host. The local cursor stays visible for zero-latency pointer feedback. Each
  *   frame end names the newest input it reflects, so the display thread can time
  *   input-to-screen latency on the iMac's own clock.
- * Control-Option-Command-Q quits (Esc is forwarded now), as do SIGINT/SIGTERM and --seconds.
+ * Control-Option-Command-Q quits, as do SIGINT/SIGTERM and --seconds.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,10 +66,12 @@ static inline int tile_w(int i) { int x0 = (i % TILES_X) * TILE; return FB_W - x
 static inline int tile_h(int i) { int y0 = (i / TILES_X) * TILE; return FB_H - y0 < TILE ? FB_H - y0 : TILE; }
 
 /* ---------------- shared state ---------------- */
-/* Tile-major framebuffer: tile i is a contiguous 64x64 block, exactly LZ4's output
-   layout, so tiles decode in place. In agp mode this memory is also the texture memory. */
-static uint16_t *tiles;
-#define TILE_SLOT(i) (tiles + (size_t)(i) * TILE * TILE)
+/* Tile-major framebuffer, two copies: tile i is a contiguous 64x64 block (LZ4's output
+   layout, so tiles decode in place) and the memory is also the texture memory. The display
+   draws from tiles_mem[front]; the decoder writes tiles_mem[1 - front]. */
+static uint16_t *tiles_mem[2];
+static volatile int front;
+#define TILE_SLOT(b, i) (tiles_mem[b] + (size_t)(i) * TILE * TILE)
 static volatile int running = 1;
 
 static struct {
@@ -147,12 +156,14 @@ static Ready rq[RQ];
 static unsigned rq_head, rq_tail;
 static pthread_mutex_t rq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rq_cond = PTHREAD_COND_INITIALIZER;
+static volatile int marks_queued;                     /* end-of-frame markers waiting in the queue */
 
 static void enqueue(const Ready *e) {
     pthread_mutex_lock(&rq_lock);
     if (rq_head - rq_tail < RQ) {                    /* tiles can't overflow: one per pool buffer */
         rq[rq_head % RQ] = *e;
         rq_head++;
+        if (e->kind == Q_MARK) marks_queued++;
         pthread_cond_signal(&rq_cond);
     } else if (e->kind == Q_TILE) {
         pool_put(e->buf); rx.tiles_dropped++;
@@ -185,13 +196,15 @@ static void handle_chunk(uint32_t frame, const ChunkHdr *c, const uint8_t *data)
 }
 
 /* ---------------- decode thread ---------------- */
-static volatile uint8_t tile_scale[N_TILES];          /* scale each tile slot currently holds */
+static volatile uint8_t tile_scale[2][N_TILES];       /* scale each slot holds, per copy */
+static uint8_t touched[N_TILES];                      /* changed in the back copy since the last swap */
 
 static void apply_tile(const Ready *r) {
     static uint16_t tmp[TILE * TILE];
     int i = r->idx, sc = CODEC_SCALE(r->codec), side = TILE >> sc, raw = side * side * 2;
     if (sc > MAX_SCALE) { rx.tiles_dropped++; return; }
-    uint16_t *slot = TILE_SLOT(i), *dst = sc ? tmp : slot;   /* full-res decodes in place */
+    int b = 1 - front;
+    uint16_t *slot = TILE_SLOT(b, i), *dst = sc ? tmp : slot;   /* full-res decodes in place */
     if (CODEC_ENC(r->codec) == CODEC_RAW565) {
         if (r->total != raw) { rx.tiles_dropped++; return; }
         memcpy(dst, r->buf, raw);
@@ -203,7 +216,8 @@ static void apply_tile(const Ready *r) {
     } else { rx.tiles_dropped++; return; }
     if (sc)                                          /* into the slot's top-left, stride 64 */
         for (int y = 0; y < side; y++) memcpy(slot + y * TILE, tmp + y * side, side * 2);
-    tile_scale[i] = (uint8_t)sc;
+    tile_scale[b][i] = (uint8_t)sc;
+    touched[i] = 1;
     rx.tiles_applied++;
 }
 
@@ -214,49 +228,32 @@ static void apply_copy(const CopyOp *op) {
     if (x % TILE || x + w > FB_W || y < 0 || y + h > FB_H || y - dy < 0 || y - dy + h > FB_H || !w || !h) {
         rx.bad_packets++; return;
     }
-    int c0 = x / TILE, c1 = (x + w + TILE - 1) / TILE;
+    int c0 = x / TILE, c1 = (x + w + TILE - 1) / TILE, b = 1 - front;
     int step = dy > 0 ? -1 : 1, r = dy > 0 ? y + h - 1 : y;   /* don't overwrite rows not yet copied */
     for (int k = 0; k < h; k++, r += step) {
         int sr = r - dy;
         for (int c = c0; c < c1; c++) {
-            uint16_t *d = TILE_SLOT((r / TILE) * TILES_X + c) + (r % TILE) * TILE;
-            uint16_t *src = TILE_SLOT((sr / TILE) * TILES_X + c) + (sr % TILE) * TILE;
+            uint16_t *d = TILE_SLOT(b, (r / TILE) * TILES_X + c) + (r % TILE) * TILE;
+            uint16_t *src = TILE_SLOT(b, (sr / TILE) * TILES_X + c) + (sr % TILE) * TILE;
             memmove(d, src, TILE * 2);
         }
     }
     for (int ty = y / TILE; ty <= (y + h - 1) / TILE; ty++)
-        for (int c = c0; c < c1; c++) tile_scale[ty * TILES_X + c] = 0;
+        for (int c = c0; c < c1; c++) { tile_scale[b][ty * TILES_X + c] = 0; touched[ty * TILES_X + c] = 1; }
 }
 
-/* The GPU reads tile memory over AGP while it draws. A scroll copy applied during that
-   window shows up as a torn, jagged band, so copies are applied by the display thread
-   itself, after GL_APPLE_fence says the GPU has finished reading and before the next
-   draw. The decoder hands over a frame's copies and waits for them (later tiles must land
-   after the copy). Tiles aren't held back: one tile is written in ~0.1 ms. */
-static pthread_mutex_t copy_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t copy_done = PTHREAD_COND_INITIALIZER;
-static CopyOp copy_pending[MAX_COPY_OPS];
-static int n_copy_pending;
-
-/* Frame-atomic presentation: while the decoder is part-way through a frame (copies applied,
-   tiles still coming), a draw would show a mix: rows a copy already moved next to rows
-   still waiting for their tile (seen as scattered stale rows on moving edges). The display
-   waits briefly for the frame to finish; the wait is capped so heavy video can't stall it. */
-static pthread_mutex_t mid_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t mid_done = PTHREAD_COND_INITIALIZER;
-static int mid_frame;
-static volatile uint32_t mid_waits, mid_timeouts;
-
-static void set_mid_frame(int v) {
-    pthread_mutex_lock(&mid_lock);
-    mid_frame = v;
-    if (!v) pthread_cond_broadcast(&mid_done);
-    pthread_mutex_unlock(&mid_lock);
-}
+/* Swap handshake: the decoder finishes a frame in the back copy and sets flip_req; the
+   display swaps right after the GPU fence confirms it's done reading the front copy, then
+   the decoder copies the tiles it changed into the new back copy. */
+static pthread_mutex_t flip_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flip_cond = PTHREAD_COND_INITIALIZER;
+static int flip_req;
+static volatile uint32_t back_input_seq, front_input_seq;   /* newest input each copy reflects */
+static volatile uint32_t flips, sync_tiles, coalesced;
 
 static struct sockaddr_in host_addr;                  /* learned by the receive thread */
 static volatile int have_host_addr;
-static volatile uint32_t applied_frame, applied_input_seq;
+static volatile uint32_t applied_frame;
 
 static void send_feedback(int s) {
     if (!have_host_addr) return;
@@ -282,31 +279,36 @@ static void *decode_thread(void *arg) {
         if (!running) { pthread_mutex_unlock(&rq_lock); close(fs); return NULL; }
         Ready r = rq[rq_tail % RQ];
         rq_tail++;
-        if (r.kind != Q_MARK && !mid_frame) set_mid_frame(1);
-        if (r.kind == Q_COPY) {               /* take all of this frame's copies at once */
-            pthread_mutex_lock(&copy_lock);
-            copy_pending[n_copy_pending++] = r.op;
-            while (rq_head != rq_tail && rq[rq_tail % RQ].kind == Q_COPY && rq[rq_tail % RQ].frame == r.frame &&
-                   n_copy_pending < MAX_COPY_OPS)
-                copy_pending[n_copy_pending++] = rq[rq_tail++ % RQ].op;
-            pthread_mutex_unlock(&rq_lock);
-            while (n_copy_pending && running) pthread_cond_wait(&copy_done, &copy_lock);
-            pthread_mutex_unlock(&copy_lock);
-            continue;
-        }
+        if (r.kind == Q_MARK) marks_queued--;
         pthread_mutex_unlock(&rq_lock);
         if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); }
+        else if (r.kind == Q_COPY) apply_copy(&r.op);
         else {
-            set_mid_frame(0);
-            applied_frame = r.frame; if (r.input_seq) applied_input_seq = r.input_seq; send_feedback(fs);
+            applied_frame = r.frame; if (r.input_seq) back_input_seq = r.input_seq; send_feedback(fs);
+            /* More complete frames already queued (falling behind)? Apply them too before
+               swapping, but swap at least every 3rd frame so the picture keeps moving. */
+            static int since_flip;
+            if (marks_queued > 0 && ++since_flip < 3) { coalesced++; continue; }
+            since_flip = 0;
+            pthread_mutex_lock(&flip_lock);
+            flip_req = 1;
+            while (flip_req && running) pthread_cond_wait(&flip_cond, &flip_lock);
+            pthread_mutex_unlock(&flip_lock);
+            int b = 1 - front, f = front, n = 0;      /* bring the new back copy up to date */
+            for (int i = 0; i < N_TILES; i++) if (touched[i]) {
+                memcpy(TILE_SLOT(b, i), TILE_SLOT(f, i), TILE_MAX_BYTES);
+                tile_scale[b][i] = tile_scale[f][i];
+                touched[i] = 0; n++;
+            }
+            sync_tiles += n;
             if (r.frame % VERIFY_EVERY == 0 && have_host_addr) {   /* state right after this frame */
                 static uint8_t vbuf[sizeof(PktHdr) + N_TILES * 5];
                 PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_VERIFY, htonl(r.frame), 0, htons(N_TILES) };
                 memcpy(vbuf, &h, sizeof h);
                 for (int i = 0; i < N_TILES; i++) {
-                    uint32_t c = htonl(tile_checksum((const uint8_t *)TILE_SLOT(i), TILE_MAX_BYTES));
+                    uint32_t c = htonl(tile_checksum((const uint8_t *)TILE_SLOT(front, i), TILE_MAX_BYTES));
                     memcpy(vbuf + sizeof h + i * 4, &c, 4);
-                    vbuf[sizeof h + N_TILES * 4 + i] = tile_scale[i];
+                    vbuf[sizeof h + N_TILES * 4 + i] = tile_scale[front][i];
                 }
                 struct sockaddr_in to = host_addr;
                 sendto(fs, vbuf, sizeof vbuf, 0, (struct sockaddr *)&to, sizeof to);
@@ -529,18 +531,22 @@ static int setup_display(int *sw, int *sh) {
 
 
 int main(int argc, char **argv) {
+    int use_input = 0;
     double seconds = 0, snap_at = -1; const char *snap_path = NULL; int snap_count = 1, snap_done = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--snapshot") && i + 2 < argc) { snap_at = atof(argv[++i]); snap_path = argv[++i]; }
         else if (!strcmp(argv[i], "--snapshots") && i + 1 < argc) snap_count = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--input")) use_input = 1;
     }
 
-    tiles = valloc((size_t)N_SLOTS * TILE * TILE * 2);
-    memset(tiles, 0, (size_t)N_SLOTS * TILE * TILE * 2);
-    for (int i = 0; i < N_TILES; i++) {      /* dark checkerboard until data arrives */
-        uint16_t c = ((i % TILES_X) ^ (i / TILES_X)) & 1 ? 0x2104 : 0x1082;
-        for (int k = 0; k < TILE * TILE; k++) TILE_SLOT(i)[k] = c;
+    for (int b = 0; b < 2; b++) {
+        tiles_mem[b] = valloc((size_t)N_SLOTS * TILE * TILE * 2);
+        memset(tiles_mem[b], 0, (size_t)N_SLOTS * TILE * TILE * 2);
+        for (int i = 0; i < N_TILES; i++) {  /* dark checkerboard until data arrives */
+            uint16_t c = ((i % TILES_X) ^ (i / TILES_X)) & 1 ? 0x2104 : 0x1082;
+            for (int k = 0; k < TILE * TILE; k++) TILE_SLOT(b, i)[k] = c;
+        }
     }
     pool_mem = valloc((size_t)NBUF * TBUF);
     for (int i = 0; i < NBUF; i++) pool_free[pool_n++] = pool_mem + (size_t)i * TBUF;
@@ -551,23 +557,25 @@ int main(int argc, char **argv) {
     printf("display %dx%d, %s\n", sw, sh, glGetString(GL_RENDERER));
     fflush(stdout);
 
-    GLuint tex[N_ATLAS];
+    GLuint tex[2][N_ATLAS];
     glEnable(RECT);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, TILE);
-    glGenTextures(N_ATLAS, tex);
+    for (int b = 0; b < 2; b++) {
+    glGenTextures(N_ATLAS, tex[b]);
     for (int k = 0; k < N_ATLAS; k++) {
-        glBindTexture(RECT, tex[k]);
+        glBindTexture(RECT, tex[b][k]);
         glTexParameteri(RECT, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(RECT, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(RECT, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(RECT, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        uint16_t *mem = TILE_SLOT(k * ATLAS_TILES);
+        uint16_t *mem = TILE_SLOT(b, k * ATLAS_TILES);
         glTextureRangeAPPLE(RECT, ATLAS_TILES * TILE * TILE * 2, mem);
         glTexParameteri(RECT, GL_TEXTURE_STORAGE_HINT_APPLE, GL_STORAGE_SHARED_APPLE);
         glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_TRUE);
         glTexImage2D(RECT, 0, GL_RGB5, TILE, ATLAS_TILES * TILE, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, mem);
+    }
     }
     if (glGetError()) printf("warning: GL error during texture setup\n");
 
@@ -577,7 +585,8 @@ int main(int argc, char **argv) {
     pthread_create(&rt, NULL, receive_thread, NULL);
     pthread_create(&dt, NULL, decode_thread, NULL);
     pthread_t it;
-    pthread_create(&it, NULL, input_thread, NULL);
+    if (use_input) pthread_create(&it, NULL, input_thread, NULL);
+    else printf("input forwarding off (--input enables it)\n");
 
     double start = now_us(), next_report = start + 1e6;
     uint32_t last_applied = 0, last_frames = 0, last_bytes = 0;
@@ -587,26 +596,17 @@ int main(int argc, char **argv) {
             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_COMMAND) &&
             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_OPTION) &&
             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_CONTROL)) break;
-        pthread_mutex_lock(&mid_lock);           /* don't draw a half-applied frame (capped wait) */
-        if (mid_frame) {
-            struct timeval tv; gettimeofday(&tv, NULL);
-            long ns = tv.tv_usec * 1000L + 4000000L;
-            struct timespec until = { tv.tv_sec + ns / 1000000000L, ns % 1000000000L };
-            mid_waits++;
-            while (mid_frame && running)
-                if (pthread_cond_timedwait(&mid_done, &mid_lock, &until) == ETIMEDOUT) { mid_timeouts++; break; }
-        }
-        pthread_mutex_unlock(&mid_lock);
-        uint32_t seq_drawn = applied_input_seq;  /* newest input whose effect this draw shows */
+        int fb = front;                          /* only this thread changes front */
+        uint32_t seq_drawn = front_input_seq;    /* newest input whose effect this draw shows */
         glClear(GL_COLOR_BUFFER_BIT);
         {
             for (int k = 0; k < N_ATLAS; k++) {
-                glBindTexture(RECT, tex[k]);
+                glBindTexture(RECT, tex[fb][k]);
                 glBegin(GL_QUADS);
                 for (int i = k * ATLAS_TILES; i < (k + 1) * ATLAS_TILES && i < N_TILES; i++) {
                     int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, w = tile_w(i), h = tile_h(i);
                     float ty = (float)((i - k * ATLAS_TILES) * TILE);
-                    int sc = tile_scale[i];
+                    int sc = tile_scale[fb][i];
                     if (!sc) {                       /* 1:1, texel centres exactly on pixels */
                         glTexCoord2f(0, ty);     glVertex2i(x0, y0);
                         glTexCoord2f(w, ty);     glVertex2i(x0 + w, y0);
@@ -627,10 +627,13 @@ int main(int argc, char **argv) {
         glSetFenceAPPLE(fence);
         glFlush();
         glFinishFenceAPPLE(fence);           /* GPU has finished reading the tile textures */
-        pthread_mutex_lock(&copy_lock);      /* safe window: apply scroll copies */
-        for (int i = 0; i < n_copy_pending; i++) apply_copy(&copy_pending[i]);
-        if (n_copy_pending) { n_copy_pending = 0; pthread_cond_broadcast(&copy_done); }
-        pthread_mutex_unlock(&copy_lock);
+        pthread_mutex_lock(&flip_lock);      /* safe point: swap to the decoder's finished copy */
+        if (flip_req) {
+            front = 1 - front; front_input_seq = back_input_seq;
+            flip_req = 0; flips++;
+            pthread_cond_broadcast(&flip_cond);
+        }
+        pthread_mutex_unlock(&flip_lock);
         if (snap_path && (now_us() - start) > snap_at * 1e6) {   /* what's on screen, as a PPM */
             static uint8_t px[FB_W * FB_H * 3];
             glReadPixels(0, 0, FB_W, FB_H, GL_RGB, GL_UNSIGNED_BYTE, px);
@@ -657,15 +660,15 @@ int main(int argc, char **argv) {
             next_report += 1e6;
             uint64_t cb1, ct1; cpu_ticks(&cb1, &ct1);
             double sys_cpu = ct1 > ct0 ? 100.0 * (cb1 - cb0) / (ct1 - ct0) : 0; cb0 = cb1; ct0 = ct1;
-            int scaled = 0; for (int i = 0; i < N_TILES; i++) scaled += tile_scale[i] != 0;
+            int scaled = 0; for (int i = 0; i < N_TILES; i++) scaled += tile_scale[front][i] != 0;
             if (lat_n) {
                 printf("input: %u events/s | input-to-screen %d samples: avg %.1f ms, min %.1f, max %.1f\n",
                        in_events, lat_n, lat_sum / lat_n, lat_min, lat_max);
                 lat_sum = lat_max = 0; lat_min = 1e9; lat_n = 0;
             }
             in_events = 0;
-            if (mid_waits) printf("atomic frames: waited %u times (%u hit the 4 ms cap)\n", mid_waits, mid_timeouts);
-            mid_waits = mid_timeouts = 0;
+            printf("buffers: %u swaps/s, %u tiles synced/s, %u frames coalesced\n", flips, sync_tiles, coalesced);
+            flips = sync_tiles = coalesced = 0;
             printf("present %3u fps | cpu %3.0f%% | tiles %4u/s applied, %u dropped total (%u pool-empty) | "
                    "%5.2f MB/s | %3d tiles scaled | host frame %u, applied %u\n",
                    frames_presented - last_frames, sys_cpu, rx.tiles_applied - last_applied, rx.tiles_dropped,
@@ -676,12 +679,11 @@ int main(int argc, char **argv) {
         if (seconds > 0 && t - start > seconds * 1e6) break;
     }
     running = 0;
-    set_mid_frame(0);
-    pthread_mutex_lock(&copy_lock); n_copy_pending = 0; pthread_cond_broadcast(&copy_done); pthread_mutex_unlock(&copy_lock);
+    pthread_mutex_lock(&flip_lock); flip_req = 0; pthread_cond_broadcast(&flip_cond); pthread_mutex_unlock(&flip_lock);
     pthread_join(rt, NULL);
     pthread_mutex_lock(&rq_lock); pthread_cond_broadcast(&rq_cond); pthread_mutex_unlock(&rq_lock);
     pthread_join(dt, NULL);
-    pthread_join(it, NULL);
+    if (use_input) pthread_join(it, NULL);
     printf("exit: %u frames presented, %u tiles applied, %u dropped, %u bad packets\n",
            frames_presented, rx.tiles_applied, rx.tiles_dropped, rx.bad_packets);
     return 0;

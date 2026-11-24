@@ -171,7 +171,15 @@ To keep injected keys out of the user's apps, in injection runs the test window 
 **Correctness tooling:** `PKT_VERIFY`. Every 60 frames the client checksums all 345 tile slots right after applying a frame; the host compares them with its model for that frame. Results:
 - ui demo, real capture, scroll copies and injection: **0 mismatched tiles** across every check. The iMac's memory is bit-exact with the host's model.
 - The notched rows on moving edges were therefore not drift. A one-frame dump of the host's captured frame (`--dump-frame N --dump-path P`, debug only) was clean too.
-- The cause was the client drawing *between* a frame's copy ops and its tiles. Fix: **frame-atomic presentation**. The display waits, capped at 4 ms, while the decoder is mid-frame. It waits ~40×/s and rarely hits the cap, and the notches are gone. Rare 1-row tile tearing remains.
+- The cause is the client drawing a half-applied frame: tiles written while the GPU reads that memory, or a frame's copies visible without its tiles.
+- **First fix, insufficient:** wait (capped at 4 ms) while the decoder is mid-frame. I wrongly called the notches "gone" based on a few snapshots. The user still saw them on the real screen; snapshots sample single instants and can't prove an intermittent artifact is absent.
+- **Second fix, by construction:** the client **double-buffers** tile memory. The GPU draws only from the front copy. The decoder writes the back copy, copies included. The display swaps right after the GPU fence, and the decoder then syncs the tiles it changed into the other copy. When behind, it coalesces up to 3 frames per swap.
+- **Cost:** ~7,000 tiles/s synced in the test-window run (each scroll copy touches the whole log panel), iMac CPU 63–67% vs ~45–50%. It could be trimmed by replaying copy ops on the other copy instead of syncing whole tiles.
+- **Status:** awaiting the user's visual confirmation.
+
+**Menu bar flicker** (reported by the user): the captured frames' top tile row changes only 0–4 tiles/s and never reverts to a recent state, so it isn't in the source. To be confirmed whether it was the iMac (tearing, which double buffering addresses) or the Mac's own menu bar.
+
+**Input capture:** turned off at the user's request (2026-11-24). The client's input forwarding is now opt-in (`--input`); don't run `--inject` or the synthesizer unless the user re-enables it.
 
 **Latency caveat:** in screen mode, "input-to-screen" (~45–50 ms) runs only until the first frame the host sent *after receiving* the input. The app's redraw and ScreenCaptureKit's capture (typically 1–2 more frames) aren't included yet. Measuring the true end-to-end figure needs the effect detected in the captured frames.
 
