@@ -1,6 +1,6 @@
 /* iMac G4 display-bridge client.
  *
- *   client [--seconds N] [--snapshot SECS PATH]
+ *   client [--seconds N] [--snapshot SECS PATH] [--snapshots N]   (N consecutive frames: PATH, PATH.1, ...)
  *
  * Threads:
  * - Receive (real-time, big socket buffer): reassembles tile chunks into buffers from a
@@ -219,6 +219,16 @@ static void apply_copy(const CopyOp *op) {
         for (int c = c0; c < c1; c++) tile_scale[ty * TILES_X + c] = 0;
 }
 
+/* The GPU reads tile memory over AGP while it draws. A scroll copy applied during that
+   window shows up as a torn, jagged band, so copies are applied by the display thread
+   itself, after GL_APPLE_fence says the GPU has finished reading and before the next
+   draw. The decoder hands over a frame's copies and waits for them (later tiles must land
+   after the copy). Tiles aren't held back: one tile is written in ~0.1 ms. */
+static pthread_mutex_t copy_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t copy_done = PTHREAD_COND_INITIALIZER;
+static CopyOp copy_pending[MAX_COPY_OPS];
+static int n_copy_pending;
+
 static struct sockaddr_in host_addr;                  /* learned by the receive thread */
 static volatile int have_host_addr;
 static volatile uint32_t applied_frame;
@@ -247,9 +257,19 @@ static void *decode_thread(void *arg) {
         if (!running) { pthread_mutex_unlock(&rq_lock); close(fs); return NULL; }
         Ready r = rq[rq_tail % RQ];
         rq_tail++;
+        if (r.kind == Q_COPY) {               /* take all of this frame's copies at once */
+            pthread_mutex_lock(&copy_lock);
+            copy_pending[n_copy_pending++] = r.op;
+            while (rq_head != rq_tail && rq[rq_tail % RQ].kind == Q_COPY && rq[rq_tail % RQ].frame == r.frame &&
+                   n_copy_pending < MAX_COPY_OPS)
+                copy_pending[n_copy_pending++] = rq[rq_tail++ % RQ].op;
+            pthread_mutex_unlock(&rq_lock);
+            while (n_copy_pending && running) pthread_cond_wait(&copy_done, &copy_lock);
+            pthread_mutex_unlock(&copy_lock);
+            continue;
+        }
         pthread_mutex_unlock(&rq_lock);
         if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); }
-        else if (r.kind == Q_COPY) apply_copy(&r.op);
         else { applied_frame = r.frame; send_feedback(fs); }
     }
 }
@@ -369,10 +389,11 @@ static int setup_display(int *sw, int *sh) {
 
 
 int main(int argc, char **argv) {
-    double seconds = 0, snap_at = -1; const char *snap_path = NULL;
+    double seconds = 0, snap_at = -1; const char *snap_path = NULL; int snap_count = 1, snap_done = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--snapshot") && i + 2 < argc) { snap_at = atof(argv[++i]); snap_path = argv[++i]; }
+        else if (!strcmp(argv[i], "--snapshots") && i + 1 < argc) snap_count = atoi(argv[++i]);
     }
 
     tiles = valloc((size_t)N_SLOTS * TILE * TILE * 2);
@@ -410,6 +431,8 @@ int main(int argc, char **argv) {
     }
     if (glGetError()) printf("warning: GL error during texture setup\n");
 
+    GLuint fence; glGenFencesAPPLE(1, &fence);
+
     pthread_t rt, dt;
     pthread_create(&rt, NULL, receive_thread, NULL);
     pthread_create(&dt, NULL, decode_thread, NULL);
@@ -445,16 +468,25 @@ int main(int argc, char **argv) {
                 glEnd();
             }
         }
+        glSetFenceAPPLE(fence);
+        glFlush();
+        glFinishFenceAPPLE(fence);           /* GPU has finished reading the tile textures */
+        pthread_mutex_lock(&copy_lock);      /* safe window: apply scroll copies */
+        for (int i = 0; i < n_copy_pending; i++) apply_copy(&copy_pending[i]);
+        if (n_copy_pending) { n_copy_pending = 0; pthread_cond_broadcast(&copy_done); }
+        pthread_mutex_unlock(&copy_lock);
         if (snap_path && (now_us() - start) > snap_at * 1e6) {   /* what's on screen, as a PPM */
             static uint8_t px[FB_W * FB_H * 3];
             glReadPixels(0, 0, FB_W, FB_H, GL_RGB, GL_UNSIGNED_BYTE, px);
-            FILE *f = fopen(snap_path, "wb");
+            char name[512];
+            if (snap_done) snprintf(name, sizeof name, "%s.%d", snap_path, snap_done); else snprintf(name, sizeof name, "%s", snap_path);
+            FILE *f = fopen(name, "wb");
             if (f) {
                 fprintf(f, "P6\n%d %d\n255\n", FB_W, FB_H);
                 for (int y = FB_H - 1; y >= 0; y--) fwrite(px + y * FB_W * 3, 1, FB_W * 3, f);
-                fclose(f); printf("snapshot written to %s\n", snap_path);
+                fclose(f); printf("snapshot written to %s\n", name);
             }
-            snap_path = NULL;
+            if (++snap_done >= snap_count) snap_path = NULL;
         }
         CGLFlushDrawable(ctx);               /* blocks to vblank (swap interval 1) */
         frames_presented++;
@@ -474,6 +506,7 @@ int main(int argc, char **argv) {
         if (seconds > 0 && t - start > seconds * 1e6) break;
     }
     running = 0;
+    pthread_mutex_lock(&copy_lock); n_copy_pending = 0; pthread_cond_broadcast(&copy_done); pthread_mutex_unlock(&copy_lock);
     pthread_join(rt, NULL);
     pthread_mutex_lock(&rq_lock); pthread_cond_broadcast(&rq_cond); pthread_mutex_unlock(&rq_lock);
     pthread_join(dt, NULL);

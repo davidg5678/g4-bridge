@@ -102,6 +102,29 @@ Full-resolution video still pins the G4 at 100% CPU and gets about half the tile
 
 `--upload copy` keeps the Milestone 1 upload path for comparison.
 
+## Milestone 3 status: done (2026-11-24, branch `milestone-3`)
+Protocol v3 adds 1/2 and 1/4 tiles, scroll copy ops, and per-frame client feedback. Every feature can be switched off on the host (`--no-flow`, `--no-scale`, `--no-copy`).
+
+| demo | M3 features off | M3 features on |
+| :--- | :--- | :--- |
+| ui (scrolling panel, bouncing box) | 65 tiles/frame, 3.4–4.4 MB/s, iMac CPU 37–45% | **20–23 tiles/frame, 0.8–1.0 MB/s**, CPU 32–35%; 5–7 copy ops move ~3,100 rows/frame; scrolling text stays sharp |
+| video (full-screen pan) | M2: ~half the tiles dropped | **60 fps, 0 dropped**, all tiles at 1/4 (145 KB/frame, 9 MB/s), CPU ~70%, client lag 2 frames |
+| static | 0.2 MB/s | 0.2 MB/s (the ticking counter goes at 1/2) |
+
+How it works and what was learned:
+- **Flow control:** the client sends PKT_FEEDBACK at each frame end and the host keeps at most 2 frames in flight. Overload now slows the frame rate instead of dropping tiles.
+- **Motion scaling:** tiles that changed in 3 of the last 4 frames are motion tiles. All of them get *one* scale per frame (1/2 if the estimate fits the byte budget, else 1/4), because mixed scales left visible steps. They're re-sent sharp after 3 static frames. Scaled tiles are drawn with a half-texel inset so GL_LINEAR never samples the neighbouring atlas slot.
+- **Scroll copies** need a full-resolution tile on the client, so scrolling wins over scaling:
+  - Tiles in a detected scroll are never treated as motion, and scaled ones are re-sent sharp so copying can start.
+  - Detection votes on unique rows per strip, then also tries the frame-wide winning shift. Without that, sparse strips (blank space past the ends of text lines) were missed and went blurry.
+- **Tearing:** the GPU reads tile memory over AGP while it draws, so a copy applied mid-draw tore the screen into a jagged band. The display thread now applies copies itself, after `glFinishFenceAPPLE` and before the next draw. A first attempt that had the decoder wait for an idle window starved it (the vblank wait spins).
+- **Local Network approval:** ad-hoc rebuilds lost it. G4Bridge.app is now signed with a self-signed "G4Bridge Local Signing" certificate (`tools/make-signing-cert.sh`).
+
+Known limits:
+- A faint 64-px grid where scaled tiles meet, because tile edges can't blend with neighbours. Fixing it needs a 1-px apron per tile.
+- Occasional 1-px specks when a tile lands mid-draw.
+- The video policy prefers 60 fps at 1/4 over ~30 fps at 1/2; this should become a knob.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

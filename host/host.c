@@ -53,6 +53,7 @@ static uint16_t *prev;         /* previous rendered frame (motion detection) */
 static uint16_t *shown;        /* host's model of the client screen (source pixels) */
 static uint8_t tile_scale_m[N_TILES];   /* scale the client shows each tile at */
 static uint8_t motion_bits[N_TILES];    /* bit k = tile changed k frames ago */
+static uint8_t scrolling[N_TILES];      /* frames left in which this tile counts as part of a scroll */
 
 static inline uint16_t rgb565be(int r, int g, int b) {
     return htons((uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)));
@@ -193,58 +194,95 @@ static int strip_tiles_full_res(int c, int y, int h) {
     return 1;
 }
 
+/* Mark a strip's rows as scrolling: such tiles are never downscaled as "motion" (blurry
+   text), and scaled ones get re-sent sharp so the next frame's copy can use them. */
+static void mark_scrolling(int c, int y, int h) {
+    for (int ty = y / TILE; ty <= (y + h - 1) / TILE; ty++) scrolling[ty * TILES_X + c] = 8;
+}
+
 static void apply_copy_to_model(const CopyOp *o) {
     int step = o->dy > 0 ? -1 : 1, r = o->dy > 0 ? o->y + o->h - 1 : o->y;
     for (int k = 0; k < o->h; k++, r += step)
         memmove(shown + r * FB_W + o->x, shown + (r - o->dy) * FB_W + o->x, o->w * 2);
 }
 
-/* Find vertical shifts strip by strip; returns ops (already applied to the model). */
+/* Find vertical shifts strip by strip; returns ops (already applied to the model).
+   Pass 1 votes per strip: each changed row whose content appears exactly once in the model
+   votes for the shift between them. Pass 2 tries each strip's own winner and the frame's
+   overall winner (sparse strips, e.g. mostly blank space past the ends of text lines,
+   rarely have enough unique rows to vote on their own) and keeps the one that explains
+   the most changed rows. */
 static int detect_scrolls(CopyOp *ops, int max_ops, const uint8_t *strip_dirty, uint32_t *rows_copied) {
-    static uint64_t hc[FB_H], hs[FB_H];
+    static uint64_t hc[TILES_X][FB_H], hs[TILES_X][FB_H];
     static int32_t tbl_y[4096]; static uint64_t tbl_h[4096];
-    int nops = 0;
-    for (int c = 0; c < TILES_X && nops < max_ops; c++) {
+    static int votes[2 * MAXDY + 1], total_votes[2 * MAXDY + 1];
+    int own_best[TILES_X], active[TILES_X];
+    memset(total_votes, 0, sizeof total_votes);
+    for (int c = 0; c < TILES_X; c++) {
+        own_best[c] = 0; active[c] = 0;
         if (!strip_dirty[c]) continue;
-        int x0 = c * TILE, w = FB_W - x0 < TILE ? FB_W - x0 : TILE;
-        int changed = 0;
+        int x0 = c * TILE, w = FB_W - x0 < TILE ? FB_W - x0 : TILE, changed = 0;
         for (int y = 0; y < FB_H; y++) {
-            hc[y] = row_hash(cur + y * FB_W + x0, w);
-            hs[y] = row_hash(shown + y * FB_W + x0, w);
-            changed += hc[y] != hs[y];
+            hc[c][y] = row_hash(cur + y * FB_W + x0, w);
+            hs[c][y] = row_hash(shown + y * FB_W + x0, w);
+            changed += hc[c][y] != hs[c][y];
         }
-        if (changed < 16) continue;
-        /* model rows by hash; -2 marks hashes seen more than once (blank lines etc.) */
-        for (int k = 0; k < 4096; k++) tbl_y[k] = -1;
+        if (changed < 4) continue;
+        active[c] = 1;
+        for (int k = 0; k < 4096; k++) tbl_y[k] = -1;   /* model rows by hash; -2 = not unique */
         for (int y = 0; y < FB_H; y++) {
-            int k = (int)(hs[y] & 4095);
-            while (tbl_y[k] != -1 && tbl_h[k] != hs[y]) k = (k + 1) & 4095;
-            if (tbl_y[k] == -1) { tbl_y[k] = y; tbl_h[k] = hs[y]; } else tbl_y[k] = -2;
+            int k = (int)(hs[c][y] & 4095);
+            while (tbl_y[k] != -1 && tbl_h[k] != hs[c][y]) k = (k + 1) & 4095;
+            if (tbl_y[k] == -1) { tbl_y[k] = y; tbl_h[k] = hs[c][y]; } else tbl_y[k] = -2;
         }
-        static int votes[2 * MAXDY + 1];
         memset(votes, 0, sizeof votes);
         for (int y = 0; y < FB_H; y++) {
-            if (hc[y] == hs[y]) continue;
-            int k = (int)(hc[y] & 4095);
-            while (tbl_y[k] != -1 && tbl_h[k] != hc[y]) k = (k + 1) & 4095;
+            if (hc[c][y] == hs[c][y]) continue;
+            int k = (int)(hc[c][y] & 4095);
+            while (tbl_y[k] != -1 && tbl_h[k] != hc[c][y]) k = (k + 1) & 4095;
             if (tbl_y[k] < 0) continue;
             int dy = y - tbl_y[k];
-            if (dy && dy >= -MAXDY && dy <= MAXDY) votes[dy + MAXDY]++;
+            if (dy && dy >= -MAXDY && dy <= MAXDY) { votes[dy + MAXDY]++; total_votes[dy + MAXDY]++; }
         }
-        int best = 0, bv = 0;
-        for (int d = 0; d <= 2 * MAXDY; d++) if (votes[d] > bv) { bv = votes[d]; best = d - MAXDY; }
-        if (bv < 8) continue;
-        /* maximal runs of rows that match the model shifted by best */
-        for (int y = 0; y < FB_H && nops < max_ops; ) {
+        int bv = 0;
+        for (int d = 0; d <= 2 * MAXDY; d++) if (votes[d] > bv) { bv = votes[d]; own_best[c] = d - MAXDY; }
+        if (bv < 8) own_best[c] = 0;
+    }
+    int global = 0, gv = 0;
+    for (int d = 0; d <= 2 * MAXDY; d++) if (total_votes[d] > gv) { gv = total_votes[d]; global = d - MAXDY; }
+    if (gv < 8) global = 0;
+
+    int nops = 0;
+    for (int c = 0; c < TILES_X && nops < max_ops; c++) {
+        if (!active[c]) continue;
+        int x0 = c * TILE, w = FB_W - x0 < TILE ? FB_W - x0 : TILE;
+        int cands[2] = { own_best[c], global }, best = 0, best_cover = 0;
+        for (int k = 0; k < 2; k++) {                    /* how many changed rows does each explain? */
+            int dy = cands[k], cover = 0;
+            if (!dy) continue;
+            for (int y = 0; y < FB_H; y++) {
+                int sy = y - dy;
+                if (sy >= 0 && sy < FB_H && hc[c][y] != hs[c][y] && hc[c][y] == hs[c][sy]) cover++;
+            }
+            if (cover > best_cover) { best_cover = cover; best = dy; }
+        }
+        if (best_cover < 4) continue;
+        for (int y = 0; y < FB_H && nops < max_ops; ) {  /* maximal matching runs */
             int sy = y - best;
-            if (sy < 0 || sy >= FB_H || hc[y] != hs[sy]) { y++; continue; }
+            if (sy < 0 || sy >= FB_H || hc[c][y] != hs[c][sy]) { y++; continue; }
             int y1 = y, ch = 0;
-            while (y1 < FB_H && y1 - best >= 0 && y1 - best < FB_H && hc[y1] == hs[y1 - best]) { ch += hc[y1] != hs[y1]; y1++; }
+            while (y1 < FB_H && y1 - best >= 0 && y1 - best < FB_H && hc[c][y1] == hs[c][y1 - best]) {
+                ch += hc[c][y1] != hs[c][y1]; y1++;
+            }
             int h = y1 - y;
-            if (h >= 16 && ch * 2 >= h && strip_tiles_full_res(c, y, h) && strip_tiles_full_res(c, y - best, h)) {
-                CopyOp o = { (uint16_t)x0, (uint16_t)y, (uint16_t)w, (uint16_t)h, (int16_t)best };
-                ops[nops++] = o;
-                *rows_copied += h;
+            if (h >= 16 && ch >= 4) {                    /* copying unchanged blank rows is harmless */
+                mark_scrolling(c, y, h);
+                mark_scrolling(c, y - best, h);
+                if (strip_tiles_full_res(c, y, h) && strip_tiles_full_res(c, y - best, h)) {
+                    CopyOp o = { (uint16_t)x0, (uint16_t)y, (uint16_t)w, (uint16_t)h, (int16_t)best };
+                    ops[nops++] = o;
+                    *rows_copied += h;
+                }
             }
             y = y1;
         }
@@ -446,6 +484,7 @@ int main(int argc, char **argv) {
         memcpy(prev, cur, FB_W * FB_H * 2);
 
         /* 3. scroll detection against the model */
+        for (int i = 0; i < N_TILES; i++) if (scrolling[i]) scrolling[i]--;
         int nops = 0;
         if (use_copy) {
             memset(strip_dirty, 0, sizeof strip_dirty);
@@ -464,7 +503,7 @@ int main(int argc, char **argv) {
            estimate fits the frame budget after the static tiles, otherwise 1/4. */
         int n_motion = 0, n_static = 0;
         for (int i = 0; i < N_TILES; i++) if (dirty[i]) {
-            if (use_scale && __builtin_popcount(motion_bits[i] & 0x0F) >= 3) n_motion++; else n_static++;
+            if (use_scale && !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3) n_motion++; else n_static++;
         }
         double est_static = n_static * 1500.0;
         int motion_sc = est_static + n_motion * avg_motion_bytes[1] <= frame_budget ? 1 : 2;
@@ -474,11 +513,11 @@ int main(int argc, char **argv) {
         for (int pass = 0; pass < 4; pass++) {
             for (int k = 0; k < N_TILES; k++) {
                 int i = pass == 3 ? (trickle_pos + k) % N_TILES : k;
-                int motion = __builtin_popcount(motion_bits[i] & 0x0F) >= 3, sc = 0;
+                int motion = !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3, sc = 0;
                 if (pass == 0) { if (!dirty[i] || (use_scale && motion)) continue; }
                 else if (pass == 1) { if (!dirty[i] || !use_scale || !motion) continue;
                                       sc = motion_sc; }
-                else if (pass == 2) { if (dirty[i] || !tile_scale_m[i] || (motion_bits[i] & 0x07)) continue;
+                else if (pass == 2) { if (dirty[i] || !tile_scale_m[i] || ((motion_bits[i] & 0x07) && !scrolling[i])) continue;
                                       if (bytes > frame_budget) { st.deferred++; continue; } }
                 else { if (sent_trickle >= trickle || dirty[i] || tile_scale_m[i]) continue;
                        if (bytes > frame_budget) break;

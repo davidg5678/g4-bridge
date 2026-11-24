@@ -43,13 +43,18 @@ build/host/lz4.o: third_party/lz4/lz4.c | build/host
 	$(HOST_CC) -O3 -c -o $@ $<
 
 # The host is a small app bundle so macOS asks for Local Network access for G4Bridge
-# alone (not for everything run from this terminal). Ad-hoc signed.
+# alone (not for everything run from this terminal). It is signed with the self-signed
+# "G4Bridge Local Signing" certificate in the login keychain (tools/make-signing-cert.sh),
+# which gives it a stable identity so the Local Network approval survives rebuilds.
+# Ad-hoc signatures change with every build, and macOS can forget the approval.
+SIGN_ID := $(shell security find-identity -p codesigning 2>/dev/null | awk '/"G4Bridge Local Signing"/ {print $$2; exit}')
 build/host/G4Bridge.app: host/host.c proto/bridge_proto.h host/bundle/Info.plist build/host/lz4.o bench/data/code.argb bench/data/photo.argb | build/host
 	rm -rf $@ && mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	cp host/bundle/Info.plist $@/Contents/
 	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o
 	cp bench/data/code.argb bench/data/photo.argb $@/Contents/Resources/
-	codesign --force --sign - --identifier local.g4bridge.host $@
+	codesign --force --sign $(if $(SIGN_ID),$(SIGN_ID),-) --identifier local.g4bridge.host $@
+	@test -n "$(SIGN_ID)" || echo "warning: ad-hoc signed; run tools/make-signing-cert.sh for a stable identity"
 
 build/host/netbench: bench/netbench.c bench/common.h | build/host
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
