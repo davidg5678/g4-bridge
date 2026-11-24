@@ -632,7 +632,8 @@ int main(int argc, char **argv) {
         /* Take a newly finished frame, if any. Safe: the GPU passed the fence of our last
            draw, so nothing reads the old front any more. No new frame: draw nothing (the
            screen keeps showing the last one, and the GPU and memory bus stay idle). */
-        int have_new = 0;
+        static int first_draw = 1;               /* the starting checkerboard, before any frame */
+        int have_new = first_draw; first_draw = 0;
         pthread_mutex_lock(&flip_lock);
         if (ready >= 0) {
             front = ready; ready = -1; flips++;
