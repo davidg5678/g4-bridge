@@ -1,0 +1,98 @@
+# iMac G4 Display Bridge — Build & Bring-up Plan
+
+## Decision: target Mac OS X 10.5.8 (Leopard), not 10.2.8 — CONFIRMED by user 2026-11-24
+
+(The iMac reports 10.5.9, build 9L31b — later than the last public 10.5.8; binaries built against the 10.5 SDK run on it.)
+
+The usual worry about Leopard is that it costs more CPU and RAM. The client will take over the display (`CGDisplayCapture` plus a full-screen GL context), which bypasses the window server's compositing, so both OSes would spend about the same per frame. What's left of the overhead is background daemons. We can turn off Spotlight indexing, Dashboard, Time Machine and similar to recover most of it. **Leopard's real advantages:**
+
+| Concern | 10.2.8 Jaguar | 10.5.8 Leopard |
+| :--- | :--- | :--- |
+| Cross-toolchain from Apple Silicon | Very hard. Modern GCC's Darwin support starts around 10.4/10.5, and Jaguar has its own crt/dyld/libgcc quirks | Well supported. FSF GCC targets `powerpc-apple-darwin9`, and the 10.5 SDK includes ppc |
+| `GL_APPLE_texture_range` (AGP DMA hint used with client_storage) | Not available (arrived in a later release) | Yes |
+| `GL_APPLE_client_storage`, rectangle textures, `GL_APPLE_ycbcr_422` | Partial or older drivers | Yes, with the most mature GeForce4 MX drivers |
+| Profiling AltiVec and latency | Old CHUD at best | Shark (CHUD), DTrace, gdb 6.3 (Xcode 3.1.4) |
+| SSH from a modern Mac | OpenSSH 3.4: needs dh-group1, ssh-dss, CBC ciphers | OpenSSH 5.x: needs only `+ssh-rsa` |
+| VNC for me | Needs a third-party server (OSXvnc) | Built-in Screen Sharing |
+| `kqueue`, modern pthreads and sockets | No kqueue (added in 10.3) | Yes |
+
+**`GL_APPLE_ycbcr_422` could matter a lot.** The GeForce4 MX can convert YCbCr 4:2:2 to RGB in hardware as it samples the texture. The G4 would then only expand 4:2:0 to 4:2:2 (cheap AltiVec work, or none if we send 4:2:2 for video tiles) and skip a full RGB conversion on the CPU. Phase 2 benchmarks will check this.
+
+Keep the 10.2.8 partition untouched. If we later want to compare, the client is plain C, so a Jaguar build could be done natively on the iMac with its own GCC 3.3. It isn't on the critical path.
+
+---
+
+## Phase 0 — Access & recon (needs you)
+1. **You provide:** the iMac's IP on the direct link, a username, and booting it into 10.5.8. Turn on Remote Login and Screen Sharing. Set up auto-login so GUI apps can launch into the console session over SSH.
+2. I add a `~/.ssh/config` entry (`HostKeyAlgorithms +ssh-rsa`, `PubkeyAcceptedAlgorithms +ssh-rsa`) and install a key. Static IPs on the direct cable, e.g. Mac `10.42.0.1`, iMac `10.42.0.2`.
+3. Recon over SSH: `system_profiler` (RAM, VRAM, Xcode present?), OS build, and a small GL tool to dump the extension list and max texture size. Check whether `/Developer/SDKs/MacOSX10.5.sdk` is there (Xcode 3.1.x).
+4. Slim Leopard down: disable Spotlight (`mdutil -a -i off`), Dashboard, Time Machine and unneeded launch agents.
+
+## Phase 1 — Cross-toolchain on Apple Silicon
+Goal: from the Mac, `make client` produces a ppc Mach-O binary that runs on the iMac.
+
+- **Sysroot:** copy `/Developer/SDKs/MacOSX10.5.sdk` straight off the iMac with `rsync`. If Xcode isn't installed there, use the SDK from an Xcode 3.1.4 dmg, which you'd need to download from Apple Developer.
+- **Linker/assembler:** a ppc-capable ld64 and `as`, built natively for arm64. Modern Apple ld64 and LLVM lld can't link PPC Mach-O, so this has to be an older ld64/cctools that still has ppc (cctools-port's older tags, or the ld64 line used by the legacy-PPC GCC projects). I'll verify which builds cleanly.
+- **Compiler:** FSF GCC configured `--target=powerpc-apple-darwin9 --with-sysroot=…`, C only, with AltiVec (`-maltivec -mcpu=7450`). Iain Sandoe maintains Darwin PPC support upstream. Install under `toolchain/prefix/`, with scripts in `toolchain/` so it's reproducible.
+- **Fallback A:** native build on the iMac over SSH: `rsync` the sources, then `make` with Xcode's gcc 4.2. A few thousand lines of C compiles in seconds on the G4, so this is fine for development even though it's slower than cross-compiling.
+- **Fallback B:** run the cross GCC as `distccd` on the Mac. Xcode 3 on the iMac has distcc built in, so it would hand compiles to the Mac and link locally.
+- **Acceptance:** cross-built hello, pthread, AltiVec and OpenGL test binaries all run on the iMac.
+
+## Phase 2 — Deploy loop & G4 benchmarks (before building the protocol)
+- `make deploy run`: `rsync` the binary, launch it in the console GUI session over SSH, stream stdout/stderr back, and grab `screencapture` over SSH so I can check the screen without VNC. VNC is the backup.
+- Microbenchmarks on the G4, which decide the design:
+  - memcpy and AltiVec bandwidth
+  - `glTexSubImage2D` MB/s and Mpx/s: BGRA 8888_REV vs 565 vs `ycbcr_422`, with and without client_storage plus texture_range, tile sizes 64 vs 128 vs full-row strips
+  - LZ4 decompress MB/s, scalar
+  - AltiVec 4:2:0 → RGB vs → 4:2:2
+  - UDP receive at about 8–10k packets/s (1472 B) on a high-priority pthread: drop rate and jitter
+  - vsync-locked swap timing
+- A matching sender benchmark on the Mac, with raw UDP blast + receive timestamps, to measure the real wire ceiling and one-way latency.
+
+## Phase 2 status — DONE 2026-11-24 (see bench/RESULTS.md)
+Changes to the original goals-doc design that the measurements force:
+- **RGB565 on the wire and in VRAM, not YCbCr 4:2:0**: zero conversion on the G4, fastest GL path (7 ms full frame), compresses as well as 4:2:0 on photos. 2vuy via `GL_YCBCR_422_APPLE` + `GL_UNSIGNED_SHORT_8_8_REV_APPLE` (the correct order on PPC) kept as a fallback for video tiles.
+- **Dirty tiles via plain glTexSubImage2D**; client storage re-DMAs the whole texture on any change on this driver, so use it only for mostly-dirty frames.
+- **Receive thread: THREAD_TIME_CONSTRAINT_POLICY + ~3.5 MB SO_RCVBUF**: 0% loss to 95 Mbit/s and ≤3.4 ms worst gap; without it, 100 ms stalls.
+- Host app will need the user's **Local Network** approval (and Screen Recording, scoped to the virtual display).
+- Network is LAN-only since 2026-11-24: Mac en8 192.168.2.1 ↔ iMac 192.168.2.3, Internet Sharing off, no DNS (RTT p50 0.8 ms).
+
+## Phase 3 — Milestones from the goals doc, built on the measured numbers
+1. **M1:** Wire protocol header (`proto/`, shared C header). Host: ScreenCaptureKit on a `CGVirtualDisplay` 1440×900, 64×64 dirty tiles, raw RGB565 over UDP. Client: GL full-screen, tile uploads.
+2. **M2:** LZ4, the colour-format fast path chosen in Phase 2, client_storage plus texture_range.
+3. **M3:** CopyRect/scroll detection, per-tile adaptive downscaling, a rate controller held to the bandwidth budget.
+4. **M4:** Input capture on the iMac (Carbon/CG event tap or the GL window's events) → UDP → `CGEventPost` on the Mac.
+5. **M5:** FireWire (optional).
+
+## Milestone 1 status: working (2026-11-24)
+Run it with `make m1 DEMO=ui|static|video SECS=20`. The host uses demo frames only; there is no screen capture yet.
+
+| demo | host | iMac presents | wire | tiles dropped |
+| :--- | :--- | :--- | :--- | :--- |
+| static (counter only) | 60 fps, 3 dirty + 6 refresh tiles/frame | 60 fps | 0.2 MB/s | 0 |
+| ui (scrolling panel, box, cursor, counter; ~22% of screen changing) | 60 fps, ~70 dirty tiles/frame | 57–60 fps | ~4 MB/s | 0 |
+| video (full-screen photo pan) | 9 fps (wire-limited, 12 MB/s) | ~38 fps, decoder starved | 11 MB/s | most |
+
+- The protocol, LZ4 RGB565 tiles, packing, pacing and refresh-based loss repair all work. The client's snapshot (`build/logs/g4snap-*.png`) matches the source pixel for pixel in layout and colour.
+- **Full-resolution video overloads the G4, not just the wire.** Receiving ~8k packets/s costs ~40% CPU in the kernel; decoding barely-compressible tiles ~33%; GPU uploads ~20%.
+  - **Milestone 2:** try larger (IP-fragmented) datagrams to cut per-packet syscalls; fix upload stalls (upload time swings 175–660 ms/s).
+  - **Milestone 3:** downscale motion tiles, and drive host rate control from client feedback (decode-queue depth and drops).
+- **Thread priorities:**
+  - Receive: real-time, no decoding.
+  - Display: normal priority. As a real-time thread, its vblank wait starved the decoder.
+  - Decode: precedence −4.
+- **Local Network approval for the ad-hoc-signed G4Bridge.app survived a rebuild.** The binary may have been identical, so this isn't proven yet.
+
+## Repo layout
+```
+host/       Swift/ObjC sender (built natively, arm64)
+client/     C99 receiver for ppc (gcc-4.2-compatible C)
+proto/      shared packet definitions
+bench/      G4 + host microbenchmarks
+toolchain/  scripts to build the cross toolchain + sysroot
+Makefile    client / deploy / run / bench targets
+```
+
+## Reality checks to keep in mind
+- A raw 1440×900 frame is about 1.9 MB even at 4:2:0, so 100 Mbit carries only about 6 full frames/s. Full-motion video at 30–60 fps depends entirely on downscaling plus compression. LZ4 compresses UI content well but video poorly. Expect video tiles at 0.5×/0.25×.
+- 10–15 ms glass-to-glass is tight. ScreenCaptureKit adds roughly a frame of capture latency, and the G4 adds up to a frame of vsync wait. ~20–35 ms is more realistic. Phase 2 will measure each stage.

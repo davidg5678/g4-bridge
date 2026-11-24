@@ -1,0 +1,107 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f633e85..1f926ca 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -14,7 +14,7 @@ if (POLICY CMP0051)
+   # stripped everywhere that access the SOURCES property, so we just
+   # defer to the OLD behavior of not including generator expressions
+   # in the output for now.
+-  cmake_policy(SET CMP0051 OLD)
++  cmake_policy(SET CMP0051 NEW)
+ endif()
+ 
+ if(CMAKE_VERSION VERSION_LESS 3.1.20141117)
+diff --git a/cctools/misc/libtool.c b/cctools/misc/libtool.c
+index a72814b..df7ffa5 100644
+--- a/cctools/misc/libtool.c
++++ b/cctools/misc/libtool.c
+@@ -2933,7 +2933,9 @@ uint64_t size)
+     struct block **p, *block, *before, *after;
+     kern_return_t r;
+ 
+-	host_pagesize = 0x2000;
++	/* xtools-arm64-host: was 0x2000; arm64 macOS uses 16K pages and the
++	   per-chunk vm_deallocate below must not free a partial page. */
++	host_pagesize = getpagesize() > 0x2000 ? getpagesize() : 0x2000;
+ 
+ 	if(cmd_flags.noflush == TRUE)
+ 	    return;
+diff --git a/cctools/otool/print_objc.c b/cctools/otool/print_objc.c
+index e8253f4..63912c7 100644
+--- a/cctools/otool/print_objc.c
++++ b/cctools/otool/print_objc.c
+@@ -29,6 +29,16 @@
+  * @APPLE_LICENSE_HEADER_END@
+  */
+ #include "stdio.h"
++/* xtools-arm64-host: old ObjC1 runtime flags absent from modern SDK headers. */
++#ifndef CLS_CLASS
++#define CLS_CLASS 0x1
++#endif
++#ifndef CLS_META
++#define CLS_META 0x2
++#endif
++#ifndef CLS_GETINFO
++#define CLS_GETINFO(cls,infomask) ((cls)->info & (infomask))
++#endif
+ #include "string.h"
+ #include "mach-o/loader.h"
+ #include "objc/objc-runtime.h"
+diff --git a/ld64/src/ld/InputFiles.cpp b/ld64/src/ld/InputFiles.cpp
+index 44147da..f02ee41 100644
+--- a/ld64/src/ld/InputFiles.cpp
++++ b/ld64/src/ld/InputFiles.cpp
+@@ -273,7 +273,9 @@ ld::File* InputFiles::makeFile(const Options::FileInfo& info, bool indirectDylib
+ 				}
+ 			}
+ 			// if requested architecture is page aligned within fat file, then remap just that portion of file
+-			if ( (fileOffset & 0x00000FFF) == 0 ) {
++			// xtools-arm64-host: test against the real page size (16K on arm64), not 4K,
++			// or mmap() at a 4K-aligned slice offset fails with EINVAL.
++			if ( (fileOffset & (getpagesize()-1)) == 0 ) {
+ 				// unmap whole file
+ 				munmap((caddr_t)p, info.fileLen);
+ 				// re-map just part we need
+@@ -860,6 +862,9 @@ void InputFiles::inferArchitecture(Options& opts, const char** archName)
+ 	opts.setArchitecture(CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, Options::kPlatformOSX);
+ #elif __arm__
+ 	opts.setArchitecture(CPU_TYPE_ARM, CPU_SUBTYPE_ARM_V6, Options::kPlatformOSX);
++#elif __arm64__ || __aarch64__
++	/* xtools-arm64-host: this build is a PPC cross linker; default to ppc. */
++	opts.setArchitecture(CPU_TYPE_POWERPC, CPU_SUBTYPE_POWERPC_ALL, Options::kPlatformOSX);
+ #else
+ 	#error unknown default architecture
+ #endif
+diff --git a/ld64/src/ld/code-sign-blobs/blob.h b/ld64/src/ld/code-sign-blobs/blob.h
+index 19c63a9..4a257cd 100644
+--- a/ld64/src/ld/code-sign-blobs/blob.h
++++ b/ld64/src/ld/code-sign-blobs/blob.h
+@@ -180,8 +180,7 @@ public:
+ 		return NULL;
+ 	}
+ 	
+-	BlobType *clone() const
+-	{ assert(validateBlob()); return specific(this->BlobCore::clone());	}
++	/* xtools-arm64-host: clone() removed (BlobCore::clone absent; unused). */
+ 
+ 	static BlobType *readBlob(int fd)
+ 	{ return specific(BlobCore::readBlob(fd, _magic, sizeof(BlobType), 0), true); }
+diff --git a/ld64/src/ld/parsers/libunwind/Registers.hpp b/ld64/src/ld/parsers/libunwind/Registers.hpp
+index 1b24a2b..1a39d55 100644
+--- a/ld64/src/ld/parsers/libunwind/Registers.hpp
++++ b/ld64/src/ld/parsers/libunwind/Registers.hpp
+@@ -36,6 +36,14 @@
+ #include <mach-o/loader.h>
+ #include <mach-o/getsect.h>
+ #include <mach/i386/thread_status.h>
++#if !defined(__i386__) && !defined(__x86_64__)
++/* xtools-arm64-host: the arm64 SDK hides the x86 thread-state types. */
++typedef struct { uint32_t __eax,__ebx,__ecx,__edx,__edi,__esi,__ebp,__esp,
++                 __ss,__eflags,__eip,__cs,__ds,__es,__fs,__gs; } i386_thread_state_t;
++typedef struct { uint64_t __rax,__rbx,__rcx,__rdx,__rdi,__rsi,__rbp,__rsp,
++                 __r8,__r9,__r10,__r11,__r12,__r13,__r14,__r15,
++                 __rip,__rflags,__cs,__fs,__gs; } x86_thread_state64_t;
++#endif
+ 
+ #include "libunwind.h"
+ #include "InternalMacros.h"

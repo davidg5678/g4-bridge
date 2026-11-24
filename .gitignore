@@ -1,0 +1,17 @@
+# Build output
+/build/
+
+# Cross toolchain: rebuilt by toolchain/build-*.sh (sources, objects, installed prefix)
+/toolchain/src/
+/toolchain/build/
+/toolchain/prefix/
+# Apple SDK and Xcode image: Apple's license doesn't allow redistribution
+/toolchain/sysroot/
+*.dmg
+
+# Generated benchmark frames (bench/data/make_frames.sh recreates them)
+/bench/data/*.argb
+/bench/data/*.png
+/bench/data/*.txt
+
+.DS_Store

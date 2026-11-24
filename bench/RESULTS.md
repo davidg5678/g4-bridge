@@ -1,0 +1,109 @@
+# Phase 2 benchmark results: iMac G4 (2026-11-24)
+
+**Machine:** 1 GHz G4 (7450), 133 MHz bus, 256 KB L2, 1 GB RAM, GeForce4 MX, Mac OS X 10.5.9 (Darwin 9.8.0), display 1440×900 @ 59.93 Hz.
+
+**Load during the runs:** iTunes was **playing** and iStat was running, about 15% CPU in total. The numbers are for "realistic use with music on", probably 5–15% below an idle machine.
+
+**Test frames:** generated stand-ins, not a capture of the real screen.
+- `code`: an editor-like frame rendered from source text (grey text on dark grey, so very little colour).
+- `photo`: a synthetic fractal photo, the worst case for compression.
+
+Reproduce with `make cpu`, `make gl`, and `RT=1 make net`.
+
+## 1. Memory bandwidth is the G4's binding limit
+
+| | MB/s |
+| :--- | ---: |
+| `memcpy` | 317 |
+| plain AltiVec load/store copy | 209 |
+
+Apple's `memcpy` uses cache-line tricks. A naive AltiVec loop is *slower*, so streaming code must use `dcbz`/`dst` prefetch or just call `memcpy`.
+
+Every full-frame pass over memory has a cost: ARGB32 (5 MB) is about 16 ms, and 2-byte pixels (2.5 MB) about 8 ms. **Use 2 bytes/pixel and as few passes as possible.**
+
+## 2. LZ4 per 64×64 tile (all 345 tiles = one full frame)
+
+| frame | format | compressed | ratio | decompress ms/frame | full repaints/s the wire allows (11.8 MB/s) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| code | argb32 | 238 KB | 21.3× | 8.6 | 48 |
+| code | **rgb565** | 145 KB | 17.4× | **3.9** | **79** |
+| code | 2vuy 4:2:2 | 143 KB | 17.7× | 4.4 | 81 |
+| code | yuv 4:2:0 | 103 KB | 18.4× | 4.3 | 112 |
+| photo | argb32 | 4442 KB | 1.1× | 38.8 | 2.6 |
+| photo | **rgb565** | 1295 KB | 2.0× | 36.2 | **8.9** |
+| photo | 2vuy 4:2:2 | 2030 KB | 1.2× | 19.3 | 5.7 |
+| photo | yuv 4:2:0 | 1343 KB | 1.4× | 22.7 | 8.6 |
+
+On photo content, RGB565 compresses as well as 4:2:0. Full-frame video at native resolution is limited to about 9 fps by the wire whatever the format, so **video tiles must be downscaled (0.5× gives about 4× fewer bytes)**, as the goals doc planned.
+
+## 3. Colour conversion (full 1440×900 frame)
+
+| | scalar | AltiVec |
+| :--- | ---: | ---: |
+| YUV 4:2:0 → ARGB32 | 44–52 ms | **15.0 ms** (bit-exact) |
+| YUV 4:2:0 → 2vuy 4:2:2 | 13–18 ms | **10.4 ms** (bit-exact, memory-bound) |
+
+## 4. GPU: texture update + full-screen draw, vsync off
+
+Times are ms per frame for the `code` frame, updating the whole frame in one call. "Error" is the mean absolute colour error of the displayed result against the source.
+
+| format | plain `glTexSubImage` | client storage, cached | client storage, shared (AGP) | error (0–255) |
+| :--- | ---: | ---: | ---: | ---: |
+| ARGB32 BGRA/8888_REV | 22.7 | 12.1 | 16.6 | 0.40 |
+| **RGB565** | 12.5 | **7.0** | 10.8 | 4.29 |
+| 2vuy YCBCR_422 / `8_8_REV` | 46.5 (driver converts in software) | 11.0 | 11.0 | 1.10 |
+| 2vuy YCBCR_422 / `8_8` | — | — | — | 87 (**wrong byte order on PPC**) |
+
+**Partial updates** (about 10% of tiles, 35 calls):
+- **Plain:** RGB565 takes **3.0 ms** and ARGB 4.7 ms, roughly proportional to the dirty area.
+- **Client storage:** about 7 ms (565) / 12 ms (ARGB) *regardless of how much changed*. With client storage, this driver re-DMAs the whole texture whenever it's touched.
+
+Per-call overhead is small: 345 tile calls versus 1 call adds about 5 ms on the plain path.
+
+**Vsync:** 16.69 ms mean, standard deviation 0.3–0.5 ms. Rock solid.
+
+**Update → GPU finished** (whole frame, client+shared): 565 10.8 ms, 2vuy 12.2 ms, ARGB 16.3 ms.
+
+## 5. Network: direct 100BASE-TX, 1472-byte UDP, Mac → iMac
+
+| target rate | loss | delivered |
+| ---: | ---: | ---: |
+| 20–95 Mbit/s | **0%** | up to **11.86 MB/s** |
+| 100 Mbit/s (line rate) | 0.7% | 11.96 MB/s |
+
+That's with `SO_RCVBUF` = 3.5 MB. Leopard *silently* refused the 4 MB request and left the buffer at 42 KB, which lost 7–17% of packets.
+
+| receiver thread | worst arrival gap | RTT p50 / p99 (32 B) |
+| :--- | ---: | ---: |
+| normal | 98–125 ms | 1.34 / 10.2 ms |
+| **real-time** (`THREAD_TIME_CONSTRAINT_POLICY`) | **2.5–3.4 ms** | 1.32 / **3.2 ms** |
+
+The RTT minimum is 0.4 ms. The 1.3 ms median is mostly on the Mac's side: a Python sender, plus the Internet Sharing bridge (`bridge100`) that this test ran through.
+
+**Rerun after switching to LAN-only** (Internet Sharing off; static 192.168.2.1 ↔ 192.168.2.3; real-time receiver; iTunes still playing):
+
+| | via Internet Sharing bridge | direct LAN-only |
+| :--- | ---: | ---: |
+| throughput / loss at 95 Mbit/s | 11.88 MB/s / 0% | 11.88 MB/s / 0% |
+| worst arrival gap (20–100 Mbit/s) | 2.5–3.4 ms | 1.3–3.0 ms |
+| RTT p50 / p99, 32 B | 1.32 / 3.19 ms | **0.80 / 3.83 ms** |
+| RTT p50 / p99, 1472 B | 1.52 / 4.03 ms | **1.13 / 3.72 ms** |
+
+Removing the bridge cut median RTT by about 0.4–0.5 ms. What remains is the wire (1472 B takes about 0.12 ms each way at 100 Mbit/s), the Python sender, and Leopard's network stack.
+
+## Design decisions these numbers support
+1. **Wire and texture format: RGB565, not YCbCr 4:2:0.**
+   - It needs no conversion pass on the G4, which saves 10–15 ms of a ~300 MB/s memory budget.
+   - It's the fastest GPU path (7.0 ms full frame).
+   - It compresses as well as 4:2:0 on photos.
+   - The cost is quality: about 4/255 average error and banding on gradients. The host can dither, and the 2vuy/`8_8_REV` path stays available for video tiles if banding is objectionable.
+2. **Dirty-tile updates use plain `glTexSubImage2D`.** It costs in proportion to the dirty area, and 10% of the screen is about 3 ms including the draw. Switch to client storage + cached hint (7 ms flat) only when most of the frame changed. The crossover is somewhere around 40–60% dirty; measure it in Milestone 2.
+3. **Decompress LZ4 straight into the texture's backing buffer.** No intermediate copies.
+4. **The receive thread must use real-time thread policy and a large socket buffer.** Without the first, iTunes-level background activity causes 100 ms stalls.
+5. **Video:** downscale motion tiles on the host (0.5× or 0.25×) and let the GPU's `GL_LINEAR` scale them up. Full-res photo content can't exceed about 9 fps on the wire.
+6. **Latency budget looks like** about 1 ms network + 4 ms decompress + 3–7 ms GPU + 0–16.7 ms vsync wait, plus the host's capture and encode time. A sub-1-frame path from network to GPU is achievable; glass-to-glass depends mainly on capture latency on the Mac.
+
+## Leopard / environment gotchas found
+- `posix_memalign` doesn't exist before 10.6; use `valloc` (page-aligned).
+- `SO_RCVBUF` requests near `kern.ipc.maxsockbuf` fail silently unless the return value is checked.
+- **macOS Local Network privacy (on the modern Mac)** blocks unapproved third-party binaries from reaching 192.168.2.x (`No route to host`). Apple's own binaries are allowed, so the Mac side of the net test used `/usr/bin/python3` (`tools/netblast.py`). The real host app will need the user's one-time Local Network approval.
