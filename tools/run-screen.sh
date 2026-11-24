@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 SECS=${1:-15}
 case "$SECS" in ''|*[!0-9]*|0) echo "seconds must be a positive integer" >&2; exit 1;; esac
 mkdir -p build/logs; rm -f build/logs/host.log build/logs/client.log
-ssh imac "cd bridge && ./client --seconds $((SECS + 6)) --snapshot $((SECS - 2)) /tmp/g4snap.ppm" > build/logs/client.log 2>&1 &
+ssh imac "cd bridge && ./client --seconds $((SECS + 6)) --snapshot $((SECS - 2)) /tmp/g4snap.ppm $CLIENT_ARGS" > build/logs/client.log 2>&1 &
 CLIENT=$!
 sleep 3
 open -n -W --stdout "$PWD/build/logs/host.log" --stderr "$PWD/build/logs/host.log" \
@@ -14,4 +14,4 @@ open -n -W --stdout "$PWD/build/logs/host.log" --stderr "$PWD/build/logs/host.lo
 wait $CLIENT || true
 echo "== host =="; cat build/logs/host.log
 echo "== iMac client =="; cat build/logs/client.log
-scp -q imac:/tmp/g4snap.ppm build/logs/ 2>/dev/null && magick build/logs/g4snap.ppm build/logs/g4snap-screen.png && echo "snapshot: build/logs/g4snap-screen.png"
+scp -q "imac:/tmp/g4snap.ppm*" build/logs/ 2>/dev/null && magick build/logs/g4snap.ppm build/logs/g4snap-screen.png && echo "snapshot: build/logs/g4snap-screen.png"

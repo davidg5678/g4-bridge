@@ -152,6 +152,20 @@ The doc's "< 5 ms round-trip feel" holds only for the pointer, which is drawn lo
 
 **Policy change:** motion tiles are downscaled only when sending them sharp would exceed the frame budget. Previously anything changing in 3 of 4 frames was scaled, which blurred small text updates.
 
+## Milestone 5 status: real capture works (2026-11-24, branch `milestone-5-capture`)
+`G4Bridge --source screen` streams a real macOS display to the iMac.
+
+- **Virtual display:** a 1440×900 @ 60 Hz display, "iMac G4 (G4Bridge)", created with the private `CGVirtualDisplay` API (same as DeskPad and BetterDisplay; checked present at runtime). macOS placed it left of the main screen. It exists only while G4Bridge runs.
+- **Capture:** ScreenCaptureKit captures *only that display* (the content filter names it), BGRA → big-endian RGB565 in memory, no cursor (the iMac draws its own), nothing written to disk. Idle frames are skipped.
+- **Permissions:** Screen Recording for G4Bridge (granted by the user 2026-11-24) and Local Network. Both survive rebuilds thanks to the self-signed certificate.
+- **Verified with `--test-window`** (an animated AppKit window on the virtual display: counter, clock, moving box, scrolling log):
+  - The iMac shows the virtual display, menu bar included, at ~60 fps with 0 drops.
+  - ~20 tiles/frame, 0.43 MB/s. Scroll copies cover the log panel (~6,400 rows/frame), so the text stays sharp.
+  - With `--no-copy`, the same panel exceeds the budget and goes to 1/2 resolution, which shows why copies matter.
+- **Seen once each, transient:** single-row glitches in scrolling text, and comb-edged moving box edges. Neither reappeared in later snapshots. Most likely tearing from tile writes landing while the GPU reads AGP memory.
+
+Next: `--inject` into the virtual display (needs Accessibility permission for G4Bridge), then latency with real capture.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)
