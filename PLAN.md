@@ -83,6 +83,25 @@ Run it with `make m1 DEMO=ui|static|video SECS=20`. The host uses demo frames on
   - Decode: precedence −4.
 - **Local Network approval for the ad-hoc-signed G4Bridge.app survived a rebuild.** The binary may have been identical, so this isn't proven yet.
 
+## Milestone 2 status: done (2026-11-24, branch `milestone-2`)
+The goals doc's AltiVec/YCbCr work was dropped, because Phase 2 showed RGB565 needs no conversion. Milestone 2 went after what Milestone 1 measured instead: receive cost, copies, and upload stalls.
+
+| change | effect (measured on the iMac, iTunes playing) |
+| :--- | :--- |
+| **8872-byte datagrams** (IP-fragmented into 6 Ethernet frames) instead of 1472 | Receiving 11 MB/s: 90% → 52% system CPU (`tools/netsize.sh`) |
+| **Buffer pool + tile-major framebuffer**: LZ4 decodes straight into the tile's final memory; no queue copy, no framebuffer copy | — |
+| **Zero-copy display (protocol v2)**: tiles padded to 64×64; 12 client-storage atlas textures with `GL_STORAGE_SHARED_APPLE`; the GPU reads tile memory over AGP; no `glTexSubImage` | ui demo: upload stalls (~13 ms blocked waiting on the GPU) gone, 0 frames over 8 ms; system CPU 66–84% → 51–61% |
+
+| demo | Milestone 1 | Milestone 2 |
+| :--- | :--- | :--- |
+| ui, iMac presents | 57–60 fps; uploads 175–660 ms/s | 59–60 fps; uploads ≈ 0; CPU 51–61% |
+| video, tiles decoded/s (host sends ~3,100) | 250–340 | 1,450–1,970 |
+| video, iMac presents | ~38 fps | 56–58 fps |
+
+Full-resolution video still pins the G4 at 100% CPU and gets about half the tiles through. That's Milestone 3: downscale motion tiles on the host, and drive the host's rate from client feedback (pool/queue depth, drops).
+
+`--upload copy` keeps the Milestone 1 upload path for comparison.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)
