@@ -164,7 +164,16 @@ The doc's "< 5 ms round-trip feel" holds only for the pointer, which is drawn lo
   - With `--no-copy`, the same panel exceeds the budget and goes to 1/2 resolution, which shows why copies matter.
 - **Seen once each, transient:** single-row glitches in scrolling text, and comb-edged moving box edges. Neither reappeared in later snapshots. Most likely tearing from tile writes landing while the GPU reads AGP memory.
 
-Next: `--inject` into the virtual display (needs Accessibility permission for G4Bridge), then latency with real capture.
+**Injection works** (Accessibility for G4Bridge granted by the user 2026-11-24). The iMac's synthetic input (`SYNTH=9 HOST_ARGS="--test-window --inject" tools/run-screen.sh`) reached the focused test window on the virtual display. It showed "keys received: hello g4 hello g4 hello g4 he" and the clicks, and the iMac displayed it.
+
+To keep injected keys out of the user's apps, in injection runs the test window activates G4Bridge and makes itself the key window.
+
+**Correctness tooling:** `PKT_VERIFY`. Every 60 frames the client checksums all 345 tile slots right after applying a frame; the host compares them with its model for that frame. Results:
+- ui demo, real capture, scroll copies and injection: **0 mismatched tiles** across every check. The iMac's memory is bit-exact with the host's model.
+- The notched rows on moving edges were therefore not drift. A one-frame dump of the host's captured frame (`--dump-frame N --dump-path P`, debug only) was clean too.
+- The cause was the client drawing *between* a frame's copy ops and its tiles. Fix: **frame-atomic presentation**. The display waits, capped at 4 ms, while the decoder is mid-frame. It waits ~40×/s and rarely hits the cap, and the notches are gone. Rare 1-row tile tearing remains.
+
+**Latency caveat:** in screen mode, "input-to-screen" (~45–50 ms) runs only until the first frame the host sent *after receiving* the input. The app's redraw and ScreenCaptureKit's capture (typically 1–2 more frames) aren't included yet. Measuring the true end-to-end figure needs the effect detected in the captured frames.
 
 ## Repo layout
 ```

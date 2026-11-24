@@ -29,6 +29,7 @@
  *                  frames in flight beyond `applied_frame`, so it slows down instead of
  *                  overrunning the G4.
  *   PKT_STATS:     PktHdr + ClientStats, about once per second.
+ *   PKT_VERIFY:    tile checksums for drift detection (see below).
  *   PKT_INPUT:     PktHdr + n_chunks x InputEvent: keyboard and mouse from the iMac,
  *                  sent as each event happens. Each datagram repeats the last few events
  *                  (the host skips seq numbers it has seen), so a lost datagram doesn't
@@ -63,7 +64,18 @@
    8872 = six full fragments (6 x 1480 IP payload - 8 UDP header); a raw tile fits in one. */
 #define MAX_DATAGRAM 8872
 
-enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6 };
+enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6,
+       PKT_VERIFY = 7 };
+/* PKT_VERIFY (client -> host, every VERIFY_EVERY frames): PktHdr (frame = the frame just
+   applied) + N_TILES big-endian FNV-1a checksums of each 64x64 tile slot + N_TILES scale
+   bytes. The host compares with its model of the client screen for that frame and reports
+   tiles that differ, which catches the two screens drifting apart. */
+#define VERIFY_EVERY 60
+static inline uint32_t tile_checksum(const uint8_t *p, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
 
 /* InputEvent.type */
 enum { IN_MOUSE_MOVE = 1, IN_MOUSE_DOWN = 2, IN_MOUSE_UP = 3, IN_SCROLL = 4,

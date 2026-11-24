@@ -238,6 +238,22 @@ static pthread_cond_t copy_done = PTHREAD_COND_INITIALIZER;
 static CopyOp copy_pending[MAX_COPY_OPS];
 static int n_copy_pending;
 
+/* Frame-atomic presentation: while the decoder is part-way through a frame (copies applied,
+   tiles still coming), a draw would show a mix: rows a copy already moved next to rows
+   still waiting for their tile (seen as scattered stale rows on moving edges). The display
+   waits briefly for the frame to finish; the wait is capped so heavy video can't stall it. */
+static pthread_mutex_t mid_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mid_done = PTHREAD_COND_INITIALIZER;
+static int mid_frame;
+static volatile uint32_t mid_waits, mid_timeouts;
+
+static void set_mid_frame(int v) {
+    pthread_mutex_lock(&mid_lock);
+    mid_frame = v;
+    if (!v) pthread_cond_broadcast(&mid_done);
+    pthread_mutex_unlock(&mid_lock);
+}
+
 static struct sockaddr_in host_addr;                  /* learned by the receive thread */
 static volatile int have_host_addr;
 static volatile uint32_t applied_frame, applied_input_seq;
@@ -266,6 +282,7 @@ static void *decode_thread(void *arg) {
         if (!running) { pthread_mutex_unlock(&rq_lock); close(fs); return NULL; }
         Ready r = rq[rq_tail % RQ];
         rq_tail++;
+        if (r.kind != Q_MARK && !mid_frame) set_mid_frame(1);
         if (r.kind == Q_COPY) {               /* take all of this frame's copies at once */
             pthread_mutex_lock(&copy_lock);
             copy_pending[n_copy_pending++] = r.op;
@@ -279,7 +296,22 @@ static void *decode_thread(void *arg) {
         }
         pthread_mutex_unlock(&rq_lock);
         if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); }
-        else { applied_frame = r.frame; if (r.input_seq) applied_input_seq = r.input_seq; send_feedback(fs); }
+        else {
+            set_mid_frame(0);
+            applied_frame = r.frame; if (r.input_seq) applied_input_seq = r.input_seq; send_feedback(fs);
+            if (r.frame % VERIFY_EVERY == 0 && have_host_addr) {   /* state right after this frame */
+                static uint8_t vbuf[sizeof(PktHdr) + N_TILES * 5];
+                PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_VERIFY, htonl(r.frame), 0, htons(N_TILES) };
+                memcpy(vbuf, &h, sizeof h);
+                for (int i = 0; i < N_TILES; i++) {
+                    uint32_t c = htonl(tile_checksum((const uint8_t *)TILE_SLOT(i), TILE_MAX_BYTES));
+                    memcpy(vbuf + sizeof h + i * 4, &c, 4);
+                    vbuf[sizeof h + N_TILES * 4 + i] = tile_scale[i];
+                }
+                struct sockaddr_in to = host_addr;
+                sendto(fs, vbuf, sizeof vbuf, 0, (struct sockaddr *)&to, sizeof to);
+            }
+        }
     }
 }
 
@@ -555,6 +587,16 @@ int main(int argc, char **argv) {
             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_COMMAND) &&
             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_OPTION) &&
             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_CONTROL)) break;
+        pthread_mutex_lock(&mid_lock);           /* don't draw a half-applied frame (capped wait) */
+        if (mid_frame) {
+            struct timeval tv; gettimeofday(&tv, NULL);
+            long ns = tv.tv_usec * 1000L + 4000000L;
+            struct timespec until = { tv.tv_sec + ns / 1000000000L, ns % 1000000000L };
+            mid_waits++;
+            while (mid_frame && running)
+                if (pthread_cond_timedwait(&mid_done, &mid_lock, &until) == ETIMEDOUT) { mid_timeouts++; break; }
+        }
+        pthread_mutex_unlock(&mid_lock);
         uint32_t seq_drawn = applied_input_seq;  /* newest input whose effect this draw shows */
         glClear(GL_COLOR_BUFFER_BIT);
         {
@@ -622,6 +664,8 @@ int main(int argc, char **argv) {
                 lat_sum = lat_max = 0; lat_min = 1e9; lat_n = 0;
             }
             in_events = 0;
+            if (mid_waits) printf("atomic frames: waited %u times (%u hit the 4 ms cap)\n", mid_waits, mid_timeouts);
+            mid_waits = mid_timeouts = 0;
             printf("present %3u fps | cpu %3.0f%% | tiles %4u/s applied, %u dropped total (%u pool-empty) | "
                    "%5.2f MB/s | %3d tiles scaled | host frame %u, applied %u\n",
                    frames_presented - last_frames, sys_cpu, rx.tiles_applied - last_applied, rx.tiles_dropped,
@@ -632,6 +676,7 @@ int main(int argc, char **argv) {
         if (seconds > 0 && t - start > seconds * 1e6) break;
     }
     running = 0;
+    set_mid_frame(0);
     pthread_mutex_lock(&copy_lock); n_copy_pending = 0; pthread_cond_broadcast(&copy_done); pthread_mutex_unlock(&copy_lock);
     pthread_join(rt, NULL);
     pthread_mutex_lock(&rq_lock); pthread_cond_broadcast(&rq_cond); pthread_mutex_unlock(&rq_lock);

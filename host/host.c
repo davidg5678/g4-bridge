@@ -504,6 +504,46 @@ static void send_frame_end(uint32_t input_seq) {
     send_raw(&m, sizeof m);
 }
 
+/* ---------------- drift check (PKT_VERIFY) ---------------- */
+#define VHIST 8
+static struct { uint32_t frame; uint32_t crc[N_TILES]; uint8_t scale[N_TILES]; } vhist[VHIST];
+static uint32_t verify_frames, verify_bad_tiles;
+
+static void model_checksums(uint32_t frame) {       /* what the client should hold after frame */
+    static uint16_t t[TILE * TILE];
+    typeof(vhist[0]) *v = &vhist[(frame / VERIFY_EVERY) % VHIST];
+    v->frame = frame;
+    for (int i = 0; i < N_TILES; i++) {
+        int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, tw = tile_w(i), th = tile_h(i);
+        memset(t, 0, sizeof t);
+        for (int r = 0; r < th; r++) memcpy(t + r * TILE, shown + (y0 + r) * FB_W + x0, tw * 2);
+        v->crc[i] = tile_checksum((const uint8_t *)t, TILE_MAX_BYTES);
+        v->scale[i] = tile_scale_m[i];
+    }
+}
+
+static void check_verify(const uint8_t *in, ssize_t r) {
+    PktHdr h; memcpy(&h, in, sizeof h);
+    if (r < (ssize_t)(sizeof h + N_TILES * 5)) return;
+    uint32_t frame = ntohl(h.frame);
+    typeof(vhist[0]) *v = &vhist[(frame / VERIFY_EVERY) % VHIST];
+    if (v->frame != frame) return;
+    int bad = 0, compared = 0; char list[200] = ""; size_t ll = 0;
+    for (int i = 0; i < N_TILES; i++) {
+        uint32_t c; memcpy(&c, in + sizeof h + i * 4, 4); c = ntohl(c);
+        uint8_t cs = in[sizeof h + N_TILES * 4 + i];
+        if (v->scale[i] || cs) continue;                  /* scaled tiles: model holds source pixels */
+        compared++;
+        if (c != v->crc[i]) {
+            bad++;
+            if (ll < sizeof list - 12) ll += snprintf(list + ll, sizeof list - ll, " %d,%d", i % TILES_X, i / TILES_X);
+        }
+    }
+    verify_frames++; verify_bad_tiles += bad;
+    printf("verify frame %u: %d of %d full-res tiles differ from the model%s%s\n", frame, bad, compared,
+           bad ? ":" : "", list);
+}
+
 /* ---------------- feedback ---------------- */
 static uint32_t client_applied;
 static uint32_t input_seen;             /* newest input seq applied (dedups the redundancy) */
@@ -512,7 +552,7 @@ static int have_feedback;
 static ClientStats prev_cs; static int have_cs;
 
 static void poll_client(void) {
-    uint8_t in[512]; ssize_t r;
+    uint8_t in[4096]; ssize_t r;
     while ((r = recv(sock, in, sizeof in, 0)) >= (ssize_t)sizeof(PktHdr)) {
         PktHdr h; memcpy(&h, in, sizeof h);
         if (ntohs(h.magic) != BRIDGE_MAGIC) continue;
@@ -527,6 +567,8 @@ static void poll_client(void) {
                 apply_input(&e);
                 if (inject) inject_event(&e);
             }
+        } else if (h.type == PKT_VERIFY) {
+            check_verify(in, r);
         } else if (h.type == PKT_FEEDBACK && r >= (ssize_t)(sizeof h + sizeof(Feedback))) {
             Feedback f; memcpy(&f, in + sizeof h, sizeof f);
             uint32_t a = ntohl(f.applied_frame);
@@ -558,6 +600,8 @@ static const char *dest_ip = "192.168.2.3", *demo = "ui", *data_dir = NULL, *sou
 static double seconds = 0, fps = 60, rate_mbps = 90;
 static int trickle = 6, inflight = 2, use_flow = 1, use_scale = 1, use_copy = 1, test_window = 0;
 static int screen_source;
+static uint32_t dump_frame;             /* --dump-frame N --dump-path P (debug): write frame N as captured */
+static const char *dump_path = "/tmp/g4bridge-host-frame.ppm";
 
 static void *frame_loop(void *arg) {
     (void)arg;
@@ -598,6 +642,18 @@ static void *frame_loop(void *arg) {
         if (screen_source) { static uint64_t seen; capture_copy_latest(cur, &seen); }
         else render_demo(demo, (uint32_t)((t_frame - start) * 60 / 1e6));
 
+        if (dump_frame && cur_frame == dump_frame) {   /* debug only: the frame as captured/rendered */
+            FILE *f = fopen(dump_path, "wb");
+            if (f) {
+                fprintf(f, "P6\n%d %d\n255\n", FB_W, FB_H);
+                for (int k = 0; k < FB_W * FB_H; k++) {
+                    uint16_t v = ntohs(cur[k]);
+                    uint8_t rgb[3] = { (uint8_t)((v >> 11) << 3), (uint8_t)(((v >> 5) & 63) << 2), (uint8_t)((v & 31) << 3) };
+                    fwrite(rgb, 1, 3, f);
+                }
+                fclose(f); printf("dumped frame %u\n", cur_frame);
+            }
+        }
         /* motion history vs the previous rendered frame */
         for (int i = 0; i < N_TILES; i++) motion_bits[i] = (uint8_t)((motion_bits[i] << 1) | tile_differs(cur, prev, i));
         memcpy(prev, cur, FB_W * FB_H * 2);
@@ -664,6 +720,7 @@ static void *frame_loop(void *arg) {
         if (motion_sent) avg_motion_bytes[motion_sc] = 0.8 * avg_motion_bytes[motion_sc] + 0.2 * motion_bytes / motion_sent;
         st.enc += (uint64_t)bytes;
         send_frame_end(input_seq_this_frame);
+        if (cur_frame % VERIFY_EVERY == 0) model_checksums(cur_frame);
         st.frames++;
 
         double t = now_us();
@@ -697,6 +754,8 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--dest")) dest_ip = v;
         else if (!strcmp(a, "--demo")) demo = v;
         else if (!strcmp(a, "--source")) source = v;
+        else if (!strcmp(a, "--dump-frame")) dump_frame = (uint32_t)atoi(v);
+        else if (!strcmp(a, "--dump-path")) dump_path = v;
         else if (!strcmp(a, "--seconds")) seconds = atof(v);
         else if (!strcmp(a, "--fps")) fps = atof(v);
         else if (!strcmp(a, "--rate")) rate_mbps = atof(v);
