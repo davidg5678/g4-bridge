@@ -1,28 +1,37 @@
 /* Wire protocol between the Mac host (sender) and the iMac G4 client (receiver).
  *
- * Transport: UDP over the direct Ethernet link, datagrams up to MAX_DATAGRAM bytes. Every multi-byte field is big-endian
- * (network order), which is also the G4's native order.
+ * Transport: UDP over the direct Ethernet link, datagrams up to MAX_DATAGRAM bytes.
+ * Every multi-byte field is big-endian (network order), which is also the G4's native order.
  *
- * Screen: FB_W x FB_H, divided into TILE x TILE tiles (the last row is shorter).
- * Pixels: RGB565, stored as big-endian 16-bit values (native on the G4, uploaded with
- * GL_RGB + GL_UNSIGNED_SHORT_5_6_5). A tile's pixel stream is always a full TILE x TILE
- * block: 64 rows of 64 pixels (128 bytes), top to bottom. Tiles on the right and bottom
- * edges are padded with zero pixels beyond the screen, so every tile has the same layout
- * and the client can use its tile memory directly as texture memory.
+ * Screen: FB_W x FB_H, divided into TILE x TILE tiles (edge tiles extend past the screen).
+ * Pixels: RGB565 as big-endian 16-bit values (native on the G4; GL_UNSIGNED_SHORT_5_6_5).
  *
- * Host -> client datagrams (port BRIDGE_PORT_CLIENT on the iMac):
- *   PKT_TILES:     PktHdr, then n_chunks x (ChunkHdr + payload bytes). A chunk is a
- *                  slice [offset, offset+len) of one tile's encoded stream (total_len
- *                  bytes). Small tiles fit whole in one chunk; big ones span datagrams.
- *   PKT_FRAME_END: PktHdr only. All tiles of `frame` have been sent; present now.
+ * A tile is sent at a scale s = 0, 1 or 2 (full, 1/2, 1/4 resolution). Its pixel stream
+ * is a square block of (TILE >> s) rows of (TILE >> s) pixels, top to bottom, covering
+ * the whole 64x64 tile area; areas beyond the screen edge are zero. The client upscales
+ * s > 0 tiles on the GPU. Full-resolution tiles therefore have the same layout on the
+ * wire, in client memory and in the texture.
+ *
+ * Host -> client datagrams (port BRIDGE_PORT_CLIENT on the iMac), all for frame `frame`:
+ *   PKT_COPY:      PktHdr (n_chunks = op count) + CopyOp[]. Sent first in a frame, twice
+ *                  (the client applies each frame's copies once). Each op moves the
+ *                  destination rectangle's content from `dy` rows above it (dy > 0
+ *                  scrolls content down; dy < 0 up). x and w are multiples of TILE (w may
+ *                  stop at FB_W), and source and destination lie within the screen.
+ *   PKT_TILES:     PktHdr + n_chunks x (ChunkHdr + payload). A chunk is a slice of one
+ *                  tile's encoded stream. Tiles of a frame are applied after its copies.
+ *   PKT_FRAME_END: PktHdr only (n_chunks = datagrams sent this frame).
  *
  * Client -> host datagrams (port BRIDGE_PORT_HOST on the Mac):
- *   PKT_STATS:     PktHdr + ClientStats, about once per second. Also tells the host the
- *                  client is alive.
+ *   PKT_FEEDBACK:  PktHdr + Feedback, whenever the client finishes applying a frame
+ *                  (all its copies and tiles decoded). The host keeps only a couple of
+ *                  frames in flight beyond `applied_frame`, so it slows down instead of
+ *                  overrunning the G4.
+ *   PKT_STATS:     PktHdr + ClientStats, about once per second.
  *
- * Loss handling: none per packet. A tile whose chunks don't all arrive is dropped; the
- * host re-sends a few unchanged tiles every frame ("trickle refresh"), so any damage
- * heals within about a second.
+ * Loss handling: a tile whose chunks don't all arrive is dropped; a lost copy op leaves
+ * the client's picture wrong. Either way the host's trickle refresh re-sends a few
+ * unchanged tiles every frame, so damage heals within about a second.
  */
 #ifndef BRIDGE_PROTO_H
 #define BRIDGE_PROTO_H
@@ -30,7 +39,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      2   /* 2: tiles always padded to 64x64 */
+#define BRIDGE_VERSION      3         /* 3: scaled tiles, copy ops, feedback */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -40,7 +49,8 @@
 #define TILES_X ((FB_W + TILE - 1) / TILE)   /* 23 */
 #define TILES_Y ((FB_H + TILE - 1) / TILE)   /* 15 */
 #define N_TILES (TILES_X * TILES_Y)          /* 345 */
-#define TILE_MAX_BYTES (TILE * TILE * 2)     /* raw RGB565 tile */
+#define TILE_MAX_BYTES (TILE * TILE * 2)     /* raw full-resolution tile */
+#define MAX_SCALE 2
 
 /* Datagrams larger than one Ethernet frame are IP-fragmented by the sender's kernel and
    reassembled by the iMac's. Receive cost on the G4 is mostly per datagram, not per frame:
@@ -48,8 +58,13 @@
    8872 = six full fragments (6 x 1480 IP payload - 8 UDP header); a raw tile fits in one. */
 #define MAX_DATAGRAM 8872
 
-enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3 };
+enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5 };
+
+/* ChunkHdr.codec: low nibble = encoding, high nibble = scale (0..MAX_SCALE). */
 enum { CODEC_RAW565 = 0, CODEC_LZ4_565 = 1 };
+#define CODEC_MAKE(enc, scale) ((uint8_t)(((scale) << 4) | (enc)))
+#define CODEC_ENC(c)   ((c) & 0x0F)
+#define CODEC_SCALE(c) ((c) >> 4)
 
 #pragma pack(push, 1)
 typedef struct {
@@ -58,17 +73,30 @@ typedef struct {
     uint8_t  type;       /* PKT_* */
     uint32_t frame;      /* host frame counter */
     uint16_t seq;        /* datagram index within the frame */
-    uint16_t n_chunks;   /* PKT_TILES: chunks that follow; PKT_FRAME_END: datagrams sent this frame */
+    uint16_t n_chunks;   /* PKT_TILES: chunks; PKT_COPY: ops; PKT_FRAME_END: datagrams this frame */
 } PktHdr;                /* 12 bytes */
 
 typedef struct {
     uint8_t  tx, ty;     /* tile column, row */
-    uint8_t  codec;      /* CODEC_* */
+    uint8_t  codec;      /* CODEC_MAKE(enc, scale) */
     uint8_t  reserved;
     uint16_t total_len;  /* encoded size of the whole tile */
     uint16_t offset;     /* where this slice starts in the encoded stream */
     uint16_t len;        /* bytes of payload following this header */
 } ChunkHdr;              /* 10 bytes */
+
+typedef struct {
+    uint16_t x, y, w, h; /* destination rectangle */
+    int16_t  dy;         /* source = destination shifted up by dy rows (y - dy) */
+} CopyOp;                /* 10 bytes */
+#define MAX_COPY_OPS 64
+
+typedef struct {
+    uint32_t applied_frame;      /* newest frame fully applied (copies + tiles decoded) */
+    uint16_t queue_depth;        /* tiles waiting for the decoder */
+    uint16_t pool_free;          /* free tile buffers */
+    uint32_t tiles_dropped;      /* total so far */
+} Feedback;
 
 typedef struct {
     uint32_t frames_presented;   /* totals since the client started */

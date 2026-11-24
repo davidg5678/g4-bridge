@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end run: client full-screen on the iMac, demo host on this Mac.
-#   [CLIENT_ARGS="--upload copy"] tools/run-m1.sh [ui|static|video] [seconds]
+#   [HOST_ARGS="--no-scale --no-copy --no-flow"] [CLIENT_ARGS=...] tools/run-m1.sh [ui|static|video] [seconds]
 set -e
 cd "$(dirname "$0")/.."
 DEMO=${1:-ui}; SECS=${2:-20}
@@ -12,7 +12,7 @@ CLIENT=$!
 sleep 3
 # Launch via LaunchServices so G4Bridge is its own app for privacy prompts.
 open -n -W --stdout "$PWD/build/logs/host.log" --stderr "$PWD/build/logs/host.log" \
-  build/host/G4Bridge.app --args --demo "$DEMO" --seconds "$SECS" || true
+  build/host/G4Bridge.app --args --demo "$DEMO" --seconds "$SECS" $HOST_ARGS || true
 wait $CLIENT || true
 echo "== host =="; cat build/logs/host.log
 echo "== iMac client =="; cat build/logs/client.log
