@@ -1,8 +1,12 @@
 /* Mac host for the iMac G4 display bridge: demo frames, no screen capture yet.
  *
- *   G4Bridge [--dest 192.168.2.3] [--demo ui|static|video|input] [--seconds N] [--fps 60]
+ *   G4Bridge [--source demo|screen] [--test-window] [--dest 192.168.2.3]
+ *            [--demo ui|static|video|input] [--seconds N] [--fps 60]
  *            [--rate 90] [--trickle 6] [--dgram 8872] [--data DIR]
  *            [--no-flow] [--no-scale] [--no-copy] [--inflight 2] [--inject]
+ *
+ * --source screen creates a 1440x900 virtual display and captures it with ScreenCaptureKit
+ * (capture.m); only that display is captured. --test-window puts an animated window on it.
  *
  * Input from the iMac (PKT_INPUT) is echoed into the demo frame: a ring at the iMac's
  * pointer and a panel with the last key and typed text, so the loop can be seen and timed
@@ -37,6 +41,8 @@
 #include <mach-o/dyld.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreText/CoreText.h>
+#include <pthread.h>
+#include "capture.h"
 #include "bridge_proto.h"
 #include "lz4.h"
 
@@ -158,9 +164,10 @@ static void apply_input(const InputEvent *e) {
 }
 
 static int inject;                      /* --inject: also post events to this Mac */
+static double inject_ox, inject_oy;     /* virtual display origin in global coordinates */
 static void inject_event(const InputEvent *e) {
     CGEventRef ev = NULL;
-    CGPoint p = CGPointMake(e->x, e->y);
+    CGPoint p = CGPointMake(e->x + inject_ox, e->y + inject_oy);
     static const CGEventType down[3] = { kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown };
     static const CGEventType up[3] = { kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp };
     static const CGEventType drag[3] = { kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged };
@@ -546,60 +553,14 @@ static const char *default_data_dir(void) {
     return "bench/data";
 }
 
-int main(int argc, char **argv) {
-    const char *dest_ip = "192.168.2.3", *demo = "ui", *data_dir = NULL;
-    double seconds = 0, fps = 60, rate_mbps = 90; int trickle = 6, inflight = 2;
-    int use_flow = 1, use_scale = 1, use_copy = 1;
-    for (int i = 1; i < argc; i++) {
-        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--no-flow")) { use_flow = 0; continue; }
-        if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
-        if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }
-        if (!strcmp(a, "--inject")) { inject = 1; continue; }
-        if (!v) { fprintf(stderr, "option %s needs a value\n", a); return 1; }
-        i++;
-        if (!strcmp(a, "--dest")) dest_ip = v;
-        else if (!strcmp(a, "--demo")) demo = v;
-        else if (!strcmp(a, "--seconds")) seconds = atof(v);
-        else if (!strcmp(a, "--fps")) fps = atof(v);
-        else if (!strcmp(a, "--rate")) rate_mbps = atof(v);
-        else if (!strcmp(a, "--trickle")) trickle = atoi(v);
-        else if (!strcmp(a, "--inflight")) inflight = atoi(v);
-        else if (!strcmp(a, "--data")) data_dir = v;
-        else if (!strcmp(a, "--dgram")) { dgram_max = (size_t)atoi(v);
-            if (dgram_max < 256 || dgram_max > MAX_DATAGRAM) { fprintf(stderr, "--dgram must be 256..%d\n", MAX_DATAGRAM); return 1; } }
-        else { fprintf(stderr, "unknown option %s\n", a); return 1; }
-    }
-    if (!data_dir) data_dir = default_data_dir();
-    rate_bps = rate_mbps * 1e6;
-    setvbuf(stdout, NULL, _IOLBF, 0);
+/* ---------------- options (set by main, read by the frame loop) ---------------- */
+static const char *dest_ip = "192.168.2.3", *demo = "ui", *data_dir = NULL, *source = "demo";
+static double seconds = 0, fps = 60, rate_mbps = 90;
+static int trickle = 6, inflight = 2, use_flow = 1, use_scale = 1, use_copy = 1, test_window = 0;
+static int screen_source;
 
-    base_code = load_argb_as_565(data_dir, "code");
-    base_photo = load_argb_as_565(data_dir, "photo");
-    cur = calloc(FB_W * FB_H, 2); prev = calloc(FB_W * FB_H, 2); shown = calloc(FB_W * FB_H, 2);
-
-    sock = socket(AF_INET, SOCK_DGRAM, 0);
-    int sndbuf = 1 << 20; setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
-    struct sockaddr_in me; memset(&me, 0, sizeof me);
-    me.sin_family = AF_INET; me.sin_port = htons(BRIDGE_PORT_HOST); me.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(sock, (struct sockaddr *)&me, sizeof me)) perror("bind (feedback from client won't arrive)");
-    fcntl(sock, F_SETFL, O_NONBLOCK);
-    memset(&dest, 0, sizeof dest);
-    dest.sin_family = AF_INET; dest.sin_port = htons(BRIDGE_PORT_CLIENT);
-    if (inet_pton(AF_INET, dest_ip, &dest.sin_addr) != 1) { fprintf(stderr, "bad --dest\n"); return 1; }
-    if (inject && !AXIsProcessTrusted())
-        printf("warning: --inject needs Accessibility permission for G4Bridge (System Settings > Privacy & Security > Accessibility)\n");
-    printf("G4Bridge host: demo=%s -> %s:%d | %.0f fps max, %.0f Mbit/s, datagrams <= %d B | flow %s (%d in flight), "
-           "scaling %s, scroll copies %s\n", demo, dest_ip, BRIDGE_PORT_CLIENT, fps, rate_mbps, (int)dgram_max,
-           use_flow ? "on" : "off", inflight, use_scale ? "on" : "off", use_copy ? "on" : "off");
-
-    PktHdr probe = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_STATS, 0, 0, 0 };   /* client ignores it */
-    if (sendto(sock, &probe, sizeof probe, 0, (struct sockaddr *)&dest, sizeof dest) < 0) {
-        perror("sendto"); fprintf(stderr, "If this is 'No route to host', allow G4Bridge under System Settings > "
-                                          "Privacy & Security > Local Network.\n");
-        return 2;
-    }
-
+static void *frame_loop(void *arg) {
+    (void)arg;
     static uint8_t enc[TILE_MAX_BYTES + TILE_MAX_BYTES / 255 + 64];
     static uint16_t px[TILE * TILE];
     static uint8_t dirty[N_TILES], strip_dirty[TILES_X];
@@ -633,8 +594,9 @@ int main(int argc, char **argv) {
         st.wait_us += t_frame - t_wait;
         next_frame = (next_frame + interval < t_frame - interval) ? t_frame : next_frame + interval;
 
-        /* 2. render (animation follows wall-clock time) */
-        render_demo(demo, (uint32_t)((t_frame - start) * 60 / 1e6));
+        /* 2. the frame: captured from the virtual display, or rendered (wall-clock animation) */
+        if (screen_source) { static uint64_t seen; capture_copy_latest(cur, &seen); }
+        else render_demo(demo, (uint32_t)((t_frame - start) * 60 / 1e6));
 
         /* motion history vs the previous rendered frame */
         for (int i = 0; i < N_TILES; i++) motion_bits[i] = (uint8_t)((motion_bits[i] << 1) | tile_differs(cur, prev, i));
@@ -718,5 +680,86 @@ int main(int argc, char **argv) {
         if (seconds > 0 && t - start > seconds * 1e6) break;
     }
     printf("host done: %u frames\n", cur_frame);
+    exit(0);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        if (!strcmp(a, "--no-flow")) { use_flow = 0; continue; }
+        if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
+        if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }
+        if (!strcmp(a, "--inject")) { inject = 1; continue; }
+        if (!strcmp(a, "--test-window")) { test_window = 1; continue; }
+        if (!v) { fprintf(stderr, "option %s needs a value\n", a); return 1; }
+        i++;
+        if (!strcmp(a, "--dest")) dest_ip = v;
+        else if (!strcmp(a, "--demo")) demo = v;
+        else if (!strcmp(a, "--source")) source = v;
+        else if (!strcmp(a, "--seconds")) seconds = atof(v);
+        else if (!strcmp(a, "--fps")) fps = atof(v);
+        else if (!strcmp(a, "--rate")) rate_mbps = atof(v);
+        else if (!strcmp(a, "--trickle")) trickle = atoi(v);
+        else if (!strcmp(a, "--inflight")) inflight = atoi(v);
+        else if (!strcmp(a, "--data")) data_dir = v;
+        else if (!strcmp(a, "--dgram")) { dgram_max = (size_t)atoi(v);
+            if (dgram_max < 256 || dgram_max > MAX_DATAGRAM) { fprintf(stderr, "--dgram must be 256..%d\n", MAX_DATAGRAM); return 1; } }
+        else { fprintf(stderr, "unknown option %s\n", a); return 1; }
+    }
+    if (!data_dir) data_dir = default_data_dir();
+    rate_bps = rate_mbps * 1e6;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    base_code = load_argb_as_565(data_dir, "code");
+    base_photo = load_argb_as_565(data_dir, "photo");
+    cur = calloc(FB_W * FB_H, 2); prev = calloc(FB_W * FB_H, 2); shown = calloc(FB_W * FB_H, 2);
+
+    sock = socket(AF_INET, SOCK_DGRAM, 0);
+    int sndbuf = 1 << 20; setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+    struct sockaddr_in me; memset(&me, 0, sizeof me);
+    me.sin_family = AF_INET; me.sin_port = htons(BRIDGE_PORT_HOST); me.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(sock, (struct sockaddr *)&me, sizeof me)) perror("bind (feedback from client won't arrive)");
+    fcntl(sock, F_SETFL, O_NONBLOCK);
+    memset(&dest, 0, sizeof dest);
+    dest.sin_family = AF_INET; dest.sin_port = htons(BRIDGE_PORT_CLIENT);
+    if (inet_pton(AF_INET, dest_ip, &dest.sin_addr) != 1) { fprintf(stderr, "bad --dest\n"); return 1; }
+    if (inject && !AXIsProcessTrusted())
+        printf("warning: --inject needs Accessibility permission for G4Bridge (System Settings > Privacy & Security > Accessibility)\n");
+    screen_source = !strcmp(source, "screen");
+    printf("G4Bridge host: %s=%s -> %s:%d | %.0f fps max, %.0f Mbit/s, datagrams <= %d B | flow %s (%d in flight), "
+           "scaling %s, scroll copies %s\n", screen_source ? "source" : "demo", screen_source ? "virtual display" : demo, dest_ip, BRIDGE_PORT_CLIENT, fps, rate_mbps, (int)dgram_max,
+           use_flow ? "on" : "off", inflight, use_scale ? "on" : "off", use_copy ? "on" : "off");
+
+    PktHdr probe = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_STATS, 0, 0, 0 };   /* client ignores it */
+    if (sendto(sock, &probe, sizeof probe, 0, (struct sockaddr *)&dest, sizeof dest) < 0) {
+        perror("sendto"); fprintf(stderr, "If this is 'No route to host', allow G4Bridge under System Settings > "
+                                          "Privacy & Security > Local Network.\n");
+        return 2;
+    }
+
+    if (screen_source) {
+        /* AppKit wants the main thread: the frame loop runs on a worker thread. */
+        app_init();
+        uint32_t vid = vdisplay_create(FB_W, FB_H, 60);
+        if (!vid) return 3;
+        for (int k = 0; k < 40; k++) {          /* let the new display register */
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+            if (CGDisplayBounds(vid).size.width > 0) break;
+        }
+        CGRect b = vdisplay_bounds();
+        inject_ox = b.origin.x; inject_oy = b.origin.y;
+        printf("virtual display %u: %.0fx%.0f at %.0f,%.0f in the desktop arrangement\n",
+               vid, b.size.width, b.size.height, b.origin.x, b.origin.y);
+        if (test_window) test_window_open(vid);
+        if (capture_start(vid, FB_W, FB_H, (int)fps)) return 4;
+        printf("capturing the virtual display\n");
+        pthread_t t;
+        pthread_create(&t, NULL, frame_loop, NULL);
+        app_run();
+        return 0;
+    }
+    frame_loop(NULL);
     return 0;
 }
+
