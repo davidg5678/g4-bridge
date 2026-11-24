@@ -191,6 +191,30 @@ To keep injected keys out of the user's apps, in injection runs the test window 
 
 **Latency caveat:** in screen mode, "input-to-screen" (~45–50 ms) runs only until the first frame the host sent *after receiving* the input. The app's redraw and ScreenCaptureKit's capture (typically 1–2 more frames) aren't included yet. Measuring the true end-to-end figure needs the effect detected in the captured frames.
 
+## Text quality (2026-11-24, branch `text-quality`)
+User feedback on the double-buffered stream:
+- Box edges: good.
+- Menu bar flicker: "pretty much fixed". Most likely caused by full-screen redraws contending for the memory bus, which changed-tile drawing removed.
+- Scrolling: good enough, with slight remaining jitter. Likely from the 60.00 Hz source vs the iMac's 59.93 Hz refresh, plus arrival jitter.
+
+Then: "make text crisper on the G4 LCD; maybe UI scaling."
+
+- **`host/aa.c` pipeline** (in the capture callback):
+  - area resampling from any capture size;
+  - optional RGB-stripe subpixel rendering with a 5-tap fringe filter;
+  - resampling gamma (text weight);
+  - unsharp sharpening;
+  - ordered dither;
+  - 565 quantization with rounding that keeps near-greys neutral (truncation darkened everything and tinted text edges).
+- **`--aa native|gray|subpixel`:** gray and subpixel make the virtual display HiDPI (macOS renders 2880×1800), and the pipeline resamples to 1440×900.
+- **`--ui-scale`:** "looks like" size.
+- **`--config FILE`:** re-read on change, for live tuning (`tools/tune.sh`, `tools/g4bridge.conf`). The test window now has a static text specimen.
+
+**Comparison on the iMac** (static specimen, so snapshots are fair here):
+- Native is crispest. **Native + sharpen 0.5** is slightly firmer still.
+- 2× greyscale and 2× subpixel look smoother and bolder but softer: strokes no longer land on the pixel grid. Subpixel adds colour fringes.
+- The 2× pipeline costs ~26 ms/frame in plain C (too slow for 60 fps; the iMac presented ~35 fps). Optimize it only if the user prefers a 2× mode; native costs ~3–8 ms.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

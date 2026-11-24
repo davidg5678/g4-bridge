@@ -600,6 +600,23 @@ static const char *dest_ip = "192.168.2.3", *demo = "ui", *data_dir = NULL, *sou
 static double seconds = 0, fps = 60, rate_mbps = 90;
 static int trickle = 6, inflight = 2, use_flow = 1, use_scale = 1, use_copy = 1, test_window = 0;
 static int screen_source;
+#include <sys/stat.h>
+static AAConfig aa;                     /* text pipeline settings (screen source) */
+static const char *aa_mode = "native";  /* native: 1x display; gray/subpixel: 2x HiDPI render, resampled */
+static double ui_scale = 1.0;
+static const char *config_path;         /* --config FILE: aa settings, re-read when the file changes */
+
+static int load_config(int announce) {  /* returns 1 if settings changed */
+    static time_t mtime;
+    struct stat st;
+    if (!config_path || stat(config_path, &st) || st.st_mtime == mtime) return 0;
+    mtime = st.st_mtime;
+    FILE *f = fopen(config_path, "r"); if (!f) return 0;
+    char buf[2048]; size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
+    int changed = aa_parse(&aa, buf);
+    if (changed && announce) { char d[160]; aa_describe(&aa, d, sizeof d); printf("config reloaded: %s\n", d); }
+    return changed;
+}
 static uint32_t top_changes, top_reverts;   /* menu-bar row diagnostics, per report */
 static uint32_t dy_hist[9], new_captures;
 static uint64_t capture_seen;                /* newest captured frame consumed */    /* scroll step per frame (0..8 px), captured frames */
@@ -645,6 +662,10 @@ static void *frame_loop(void *arg) {
             }
         }
         poll_client();
+        if (screen_source && config_path) {     /* live tweaking */
+            static double next_check;
+            if (now_us() > next_check) { next_check = now_us() + 500000; if (load_config(1)) capture_set_aa(&aa); }
+        }
         double t_frame = now_us();
         last_frame_start = t_frame;
         uint32_t input_seq_this_frame = input_seen;
@@ -766,6 +787,7 @@ static void *frame_loop(void *arg) {
                    st.frames, st.dirty / f, st.s1 / f, st.s2 / f, st.refine / f, st.trickle / f,
                    st.ops / f, st.rows / f, st.enc / 1024.0 / f, stat_bytes / 1e6, st.wait_us / 1000.0,
                    have_feedback ? (int)(cur_frame - client_applied) : -1);
+            if (screen_source) printf("      pipeline %.1f ms/frame\n", capture_process_ms());
             printf("      top row: %u tile changes/s, %u back to a recent state | new captures %u | scroll step px "
                    "0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n", top_changes, top_reverts, new_captures, dy_hist[0], dy_hist[1],
                    dy_hist[2], dy_hist[3], dy_hist[4], dy_hist[5] + dy_hist[6] + dy_hist[7] + dy_hist[8]);
@@ -794,6 +816,9 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--dest")) dest_ip = v;
         else if (!strcmp(a, "--demo")) demo = v;
         else if (!strcmp(a, "--source")) source = v;
+        else if (!strcmp(a, "--aa")) aa_mode = v;
+        else if (!strcmp(a, "--ui-scale")) ui_scale = atof(v);
+        else if (!strcmp(a, "--config")) config_path = v;
         else if (!strcmp(a, "--dump-frame")) dump_frame = (uint32_t)atoi(v);
         else if (!strcmp(a, "--dump-path")) dump_path = v;
         else if (!strcmp(a, "--seconds")) seconds = atof(v);
@@ -846,7 +871,14 @@ int main(int argc, char **argv) {
     if (screen_source) {
         /* AppKit wants the main thread: the frame loop runs on a worker thread. */
         app_init();
-        uint32_t vid = vdisplay_create(FB_W, FB_H, 60);
+        aa_defaults(&aa);
+        int hidpi = strcmp(aa_mode, "native") != 0;
+        if (!strcmp(aa_mode, "gray")) aa.subpixel = 0;
+        if (ui_scale < 0.5 || ui_scale > 2) { fprintf(stderr, "--ui-scale must be 0.5..2\n"); return 1; }
+        load_config(0);                         /* the file overrides the mode's defaults */
+        char d[160]; aa_describe(&aa, d, sizeof d);
+        printf("text: %s, ui scale %.2f | %s\n", hidpi ? "2x HiDPI render, resampled" : "native 1x", ui_scale, d);
+        uint32_t vid = vdisplay_create(FB_W, FB_H, 60, hidpi, ui_scale);
         if (!vid) return 3;
         for (int k = 0; k < 40; k++) {          /* let the new display register */
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
@@ -857,7 +889,9 @@ int main(int argc, char **argv) {
         printf("virtual display %u: %.0fx%.0f at %.0f,%.0f in the desktop arrangement\n",
                vid, b.size.width, b.size.height, b.origin.x, b.origin.y);
         if (test_window) test_window_open(vid, inject);
-        if (capture_start(vid, FB_W, FB_H, (int)fps)) return 4;
+        int bw, bh; vdisplay_backing_size(&bw, &bh);
+        if (capture_start(vid, bw, bh, FB_W, FB_H, (int)fps, &aa)) return 4;
+        printf("capturing %dx%d -> %dx%d\n", bw, bh, FB_W, FB_H);
         printf("capturing the virtual display\n");
         pthread_t t;
         pthread_create(&t, NULL, frame_loop, NULL);

@@ -13,8 +13,15 @@
 /* Must be called on the main thread before anything else (sets up NSApplication). */
 void app_init(void);
 
-/* Creates a w x h @ hz virtual display; returns its display ID, or 0 on failure. */
-uint32_t vdisplay_create(int w, int h, double hz);
+#include "aa.h"
+
+/* Creates a virtual display for a w x h output @ hz; returns its display ID, or 0 on failure.
+   ui_scale > 1 makes the UI bigger (it "looks like" w/ui_scale x h/ui_scale); with hidpi,
+   macOS renders at 2x and the capture is resampled down to w x h (crisper text). */
+uint32_t vdisplay_create(int w, int h, double hz, int hidpi, double ui_scale);
+
+/* Pixel size macOS renders the virtual display at (capture this). */
+void vdisplay_backing_size(int *w, int *h);
 
 /* Global bounds of the virtual display (for injecting pointer events onto it). */
 CGRect vdisplay_bounds(void);
@@ -24,9 +31,16 @@ CGRect vdisplay_bounds(void);
    whatever app the user had focused. It shows the clicks and keys it receives. */
 void test_window_open(uint32_t display_id, int take_focus);
 
-/* Starts capturing display_id at w x h, up to fps. Blocks until the stream runs.
-   Returns 0 on success; on failure prints why (e.g. Screen Recording not allowed). */
-int capture_start(uint32_t display_id, int w, int h, int fps);
+/* Starts capturing display_id at w x h pixels, delivering ow x oh frames through the text
+   pipeline (aa.h), up to fps. Blocks until the stream runs. Returns 0 on success; on failure
+   prints why (e.g. Screen Recording not allowed). */
+int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa);
+
+/* New pipeline settings; the newest captured frame is re-rendered right away. */
+void capture_set_aa(const AAConfig *c);
+
+/* Average pipeline time per frame (ms) since the last call. */
+double capture_process_ms(void);
 
 /* Copies the newest captured frame (RGB565 big-endian, w x h) into dst if it is newer
    than *seen. Returns 1 if copied. */

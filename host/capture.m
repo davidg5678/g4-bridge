@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <arpa/inet.h>
 #include "capture.h"
+#include "aa.h"
 
 /* ---- private CoreGraphics virtual-display API (present since macOS 11; checked at runtime) ---- */
 @interface CGVirtualDisplayDescriptor : NSObject
@@ -39,25 +40,32 @@ void app_init(void) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
-uint32_t vdisplay_create(int w, int h, double hz) {
+static int backing_w, backing_h;
+
+uint32_t vdisplay_create(int w, int h, double hz, int hidpi, double ui_scale) {
+    /* "Looks like" size in points: ui_scale > 1 makes the UI bigger. With hidpi, macOS renders
+       it at 2x (Retina-quality text) and capture.m resamples that down to w x h. */
+    int lw = (int)lround(w / ui_scale), lh = (int)lround(h / ui_scale), k = hidpi ? 2 : 1;
+    backing_w = lw * k; backing_h = lh * k;
     if (!NSClassFromString(@"CGVirtualDisplay")) { fprintf(stderr, "CGVirtualDisplay not available\n"); return 0; }
     CGVirtualDisplayDescriptor *d = [[NSClassFromString(@"CGVirtualDisplayDescriptor") alloc] init];
     d.queue = dispatch_get_main_queue();
     d.name = @"iMac G4 (G4Bridge)";
-    d.maxPixelsWide = (uint32_t)w; d.maxPixelsHigh = (uint32_t)h;
+    d.maxPixelsWide = (uint32_t)backing_w; d.maxPixelsHigh = (uint32_t)backing_h;
     d.sizeInMillimeters = CGSizeMake(367, 229);        /* 17" 16:10, so macOS picks ~100 dpi */
     d.vendorID = 0x4734; d.productID = 0x0017; d.serialNum = 0x2003;
     d.terminationHandler = ^(id a, id b) { (void)a; (void)b; fprintf(stderr, "virtual display terminated\n"); };
     vdisplay = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
     if (!vdisplay) { fprintf(stderr, "could not create virtual display\n"); return 0; }
     CGVirtualDisplaySettings *s = [[NSClassFromString(@"CGVirtualDisplaySettings") alloc] init];
-    s.hiDPI = 0;
-    s.modes = @[ [[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:w height:h refreshRate:hz] ];
+    s.hiDPI = hidpi ? 1 : 0;
+    s.modes = @[ [[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:lw height:lh refreshRate:hz] ];
     if (![vdisplay applySettings:s]) { fprintf(stderr, "could not apply virtual display mode\n"); return 0; }
     return vdisplay.displayID;
 }
 
 CGRect vdisplay_bounds(void) { return vdisplay ? CGDisplayBounds(vdisplay.displayID) : CGRectZero; }
+void vdisplay_backing_size(int *w, int *h) { *w = backing_w; *h = backing_h; }
 
 /* ---- test window: animated content on the virtual display ---- */
 @interface TestView : NSView
@@ -114,12 +122,32 @@ CGRect vdisplay_bounds(void) { return vdisplay ? CGDisplayBounds(vdisplay.displa
         [s drawAtPoint:NSMakePoint(panel.origin.x + 12, y) withAttributes:mono];
     }
     [NSGraphicsContext restoreGraphicsState];
+    /* static text specimen for judging crispness on the iMac */
+    NSArray *specimen = @[ @[@"Helvetica", @11], @[@"Helvetica", @13], @[@".AppleSystemUIFont", @12],
+                           @[@".AppleSystemUIFont", @15], @[@"Menlo", @11], @[@"Menlo", @13], @[@"Times New Roman", @15],
+                           @[@"Helvetica-Bold", @12] ];
+    NSString *sample = @"The quick brown fox jumps over the lazy dog 0123456789 il1| {}[]";
+    for (int panel = 0; panel < 2; panel++) {
+        NSRect pr = NSMakeRect(40 + panel * 370, 430, 360, 250);
+        [(panel ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.08 alpha:1]) setFill];
+        NSRectFill(pr);
+        int y = 440;
+        for (NSArray *f in specimen) {
+            NSFont *font = [NSFont fontWithName:f[0] size:[f[1] doubleValue]];
+            if (!font) font = [NSFont systemFontOfSize:[f[1] doubleValue]];
+            NSDictionary *at = @{ NSFontAttributeName: font,
+                                  NSForegroundColorAttributeName: panel ? [NSColor blackColor] : [NSColor whiteColor] };
+            [[NSString stringWithFormat:@"%@ %@: %@", [f[0] hasPrefix:@"."] ? @"System" : f[0], f[1], sample]
+                drawAtPoint:NSMakePoint(pr.origin.x + 8, y) withAttributes:at];
+            y += (int)[f[1] doubleValue] + 14;
+        }
+    }
     /* what injection delivered to this window */
     NSDictionary *inj = @{ NSFontAttributeName: [NSFont monospacedSystemFontOfSize:20 weight:NSFontWeightMedium],
                            NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1 green:0.9 blue:0.5 alpha:1] };
     [[NSString stringWithFormat:@"clicks received: %d   last at %.0f,%.0f", self.clicks, self.lastClick.x, self.lastClick.y]
-        drawAtPoint:NSMakePoint(40, 700) withAttributes:inj];
-    [[NSString stringWithFormat:@"keys received: %@_", self.typed ? self.typed : @""] drawAtPoint:NSMakePoint(40, 740) withAttributes:inj];
+        drawAtPoint:NSMakePoint(40, 760) withAttributes:inj];
+    [[NSString stringWithFormat:@"keys received: %@_", self.typed ? self.typed : @""] drawAtPoint:NSMakePoint(40, 800) withAttributes:inj];
     if (self.clicks) {
         [[NSColor colorWithCalibratedRed:1 green:0.3 blue:0.3 alpha:1] setFill];
         NSRectFill(NSMakeRect(self.lastClick.x - 6, self.lastClick.y - 6, 12, 12));
@@ -174,8 +202,42 @@ void test_window_open(uint32_t display_id, int take_focus) {   /* runs once the 
 /* ---- ScreenCaptureKit ---- */
 static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t *latest;
-static int cap_w, cap_h;
+static int cap_w, cap_h, out_w, out_h;
 static uint64_t latest_count;
+static AAConfig aa_cfg;                      /* protected by frame_lock */
+static CVPixelBufferRef last_pb;             /* newest captured frame, kept for re-rendering */
+static dispatch_queue_t cap_queue;
+static double process_ms_total; static uint32_t process_n;
+
+/* Captured BGRA -> pipeline -> latest (RGB565 big-endian, out_w x out_h). Capture queue only. */
+static void process_buffer(CVPixelBufferRef pb) {
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *base = CVPixelBufferGetBaseAddress(pb);
+    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+    static uint16_t *tmp;
+    if (!tmp) tmp = malloc((size_t)out_w * out_h * 2);
+    pthread_mutex_lock(&frame_lock); AAConfig c = aa_cfg; pthread_mutex_unlock(&frame_lock);
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    aa_process(base, w, h, bpr, tmp, out_w, out_h, &c);
+    process_ms_total += (CFAbsoluteTimeGetCurrent() - t0) * 1000; process_n++;
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    pthread_mutex_lock(&frame_lock);
+    memcpy(latest, tmp, (size_t)out_w * out_h * 2);
+    latest_count++;
+    pthread_mutex_unlock(&frame_lock);
+}
+
+void capture_set_aa(const AAConfig *c) {
+    pthread_mutex_lock(&frame_lock); aa_cfg = *c; pthread_mutex_unlock(&frame_lock);
+    if (cap_queue) dispatch_async(cap_queue, ^{ if (last_pb) process_buffer(last_pb); });   /* re-render now */
+}
+
+double capture_process_ms(void) {            /* average pipeline time since the last call */
+    double r = process_n ? process_ms_total / process_n : 0;
+    process_ms_total = 0; process_n = 0;
+    return r;
+}
 
 @interface CaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
@@ -191,22 +253,10 @@ static uint64_t latest_count;
     }
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    const uint8_t *base = CVPixelBufferGetBaseAddress(pb);
-    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-    int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
-    if (w > cap_w) w = cap_w;
-    if (h > cap_h) h = cap_h;
-    pthread_mutex_lock(&frame_lock);
-    for (int y = 0; y < h; y++) {                       /* BGRA -> RGB565, big-endian for the G4 */
-        const uint8_t *p = base + y * bpr;
-        uint16_t *d = latest + y * cap_w;
-        for (int x = 0; x < w; x++, p += 4)
-            d[x] = htons((uint16_t)(((p[2] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[0] >> 3)));
-    }
-    latest_count++;
-    pthread_mutex_unlock(&frame_lock);
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRetain(pb);
+    if (last_pb) CVPixelBufferRelease(last_pb);
+    last_pb = pb;
+    process_buffer(pb);
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
@@ -217,9 +267,10 @@ static uint64_t latest_count;
 static SCStream *stream;
 static CaptureOutput *output;
 
-int capture_start(uint32_t display_id, int w, int h, int fps) {
-    cap_w = w; cap_h = h;
-    latest = calloc((size_t)w * h, 2);
+int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa) {
+    cap_w = w; cap_h = h; out_w = ow; out_h = oh;
+    aa_cfg = *aa;
+    latest = calloc((size_t)ow * oh, 2);
     __block SCDisplay *display = nil;
     __block NSString *err = nil;
     for (int attempt = 0; attempt < 20 && !display && !err; attempt++) {   /* a new display takes a moment to appear */
@@ -244,13 +295,14 @@ int capture_start(uint32_t display_id, int w, int h, int fps) {
     cfg.width = (size_t)w; cfg.height = (size_t)h;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, fps * 2);   /* exactly 1/fps drops frames that arrive a hair early */
-    cfg.queueDepth = 3;
+    cfg.queueDepth = 5;                                 /* one buffer is kept for re-rendering */
     cfg.showsCursor = NO;                               /* the iMac draws its own cursor */
     cfg.colorSpaceName = kCGColorSpaceSRGB;
     output = [[CaptureOutput alloc] init];
     stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
     NSError *addErr = nil;
     dispatch_queue_t q = dispatch_queue_create("g4bridge.capture", DISPATCH_QUEUE_SERIAL);
+    cap_queue = q;
     if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr]) {
         fprintf(stderr, "addStreamOutput: %s\n", addErr.localizedDescription.UTF8String); return -1;
     }
@@ -280,7 +332,7 @@ int capture_copy_latest(uint16_t *dst, uint64_t *seen) {
     int copied = 0;
     pthread_mutex_lock(&frame_lock);
     if (latest && latest_count != *seen) {
-        memcpy(dst, latest, (size_t)cap_w * cap_h * 2);
+        memcpy(dst, latest, (size_t)out_w * out_h * 2);
         *seen = latest_count;
         copied = 1;
     }

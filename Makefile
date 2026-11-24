@@ -54,13 +54,16 @@ build/host/lz4.o: third_party/lz4/lz4.c | build/host
 # which gives it a stable identity so the Local Network approval survives rebuilds.
 # Ad-hoc signatures change with every build, and macOS can forget the approval.
 SIGN_ID := $(shell security find-identity -p codesigning 2>/dev/null | awk '/"G4Bridge Local Signing"/ {print $$2; exit}')
-build/host/capture.o: host/capture.m host/capture.h | build/host
+build/host/aa.o: host/aa.c host/aa.h | build/host
+	$(HOST_CC) -O3 -Wall -c -o $@ $<
+
+build/host/capture.o: host/capture.m host/capture.h host/aa.h | build/host
 	$(HOST_CC) -fobjc-arc -O2 -Wall -Iproto -c -o $@ $<
 
-build/host/G4Bridge.app: host/host.c host/capture.h proto/bridge_proto.h host/bundle/Info.plist build/host/lz4.o build/host/capture.o bench/data/code.argb bench/data/photo.argb | build/host
+build/host/G4Bridge.app: host/host.c host/capture.h host/aa.h proto/bridge_proto.h host/bundle/Info.plist build/host/lz4.o build/host/capture.o build/host/aa.o bench/data/code.argb bench/data/photo.argb | build/host
 	rm -rf $@ && mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	cp host/bundle/Info.plist $@/Contents/
-	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o \
+	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o build/host/aa.o \
 	  -framework ApplicationServices -framework CoreText -framework AppKit -framework ScreenCaptureKit \
 	  -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Foundation
 	cp bench/data/code.argb bench/data/photo.argb $@/Contents/Resources/
