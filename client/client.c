@@ -53,6 +53,16 @@ static struct {
     volatile uint32_t decode_us;
 } rx;
 static volatile uint32_t frames_presented, upload_us, upload_max_us, slow_uploads;
+static volatile uint32_t upload_max_cpu_us, upload_max_tiles;   /* for the worst frame each second */
+
+/* CPU time this thread has used: wall time minus this = time preempted or blocked. */
+static double thread_cpu_us(void) {
+    thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    mach_port_t t = mach_thread_self();
+    thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&bi, &n);
+    mach_port_deallocate(mach_task_self(), t);
+    return bi.user_time.seconds * 1e6 + bi.user_time.microseconds + bi.system_time.seconds * 1e6 + bi.system_time.microseconds;
+}
 
 static double now_us(void) {
     static mach_timebase_info_data_t tb;
@@ -277,7 +287,7 @@ static void upload_dirty(void) {
     memset(dirty, 0, sizeof dirty);
     pthread_mutex_unlock(&dirty_lock);
     if (!count) return;
-    double t0 = now_us();
+    double t0 = now_us(), c0 = thread_cpu_us();
     int row_len = -1;
     for (int i = 0; i < N_TILES; i++) {
         if (!snap[i]) continue;
@@ -288,7 +298,7 @@ static void upload_dirty(void) {
     }
     uint32_t dt = (uint32_t)(now_us() - t0);
     upload_us += dt;
-    if (dt > upload_max_us) upload_max_us = dt;
+    if (dt > upload_max_us) { upload_max_us = dt; upload_max_cpu_us = (uint32_t)(thread_cpu_us() - c0); upload_max_tiles = count; }
     if (dt > 8000) slow_uploads++;
 }
 
@@ -356,9 +366,10 @@ int main(int argc, char **argv) {
         if (t >= next_report) {
             next_report += 1e6;
             printf("present %3u fps | tiles %4u/s applied, %u dropped total (%u pool-empty) | %5.2f MB/s | "
-                   "worst upload %4.1f ms, %u frames >8 ms | host frame %u\n",
+                   "worst upload %4.1f ms (%4.1f ms on-CPU, %u tiles), %u frames >8 ms | host frame %u\n",
                    frames_presented - last_frames, rx.tiles_applied - last_applied, rx.tiles_dropped,
-                   rx.pool_empty, (rx.bytes - last_bytes) / 1e6, upload_max_us / 1000.0, slow_uploads, rx.last_frame);
+                   rx.pool_empty, (rx.bytes - last_bytes) / 1e6, upload_max_us / 1000.0, upload_max_cpu_us / 1000.0,
+                   upload_max_tiles, slow_uploads, rx.last_frame);
             fflush(stdout);
             last_frames = frames_presented; last_applied = rx.tiles_applied; last_bytes = rx.bytes;
             upload_max_us = 0; slow_uploads = 0;
