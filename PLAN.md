@@ -125,6 +125,33 @@ Known limits:
 - Occasional 1-px specks when a tile lands mid-draw.
 - The video policy prefers 60 fps at 1/4 over ~30 fps at 1/2; this should become a knob.
 
+## Milestone 4 status: input forwarding works, in echo mode (2026-11-24, branch `milestone-4`)
+Protocol v4 adds `PKT_INPUT` (each event carries a sequence number, and every datagram repeats the last 3 events so a lost datagram can't leave a key stuck). `PKT_FRAME_END` now names the newest input that frame reflects.
+
+- **iMac client:**
+  - A session-level `CGEventTap` intercepts keyboard, mouse buttons, movement, scrolling and modifiers, and swallows them so local apps (Finder, iTunes) don't react. This works because "access for assistive devices" was already on.
+  - The local hardware cursor stays visible, so pointer feedback is instant.
+  - Control-Option-Command-Q quits; Esc is now forwarded.
+- **Host:** echoes input into the frame (a ring at the iMac's pointer, plus last key and typed text via CoreText), and starts a frame early when input arrives. `--inject` posts the events with `CGEventPost`. It's off and untested: it needs Accessibility permission for G4Bridge, and until there's a virtual display the clicks would land on the real main screen.
+- **Test:** `tools/run-m4.sh` drives synthetic HID input on the iMac (`bench/inputsynth.c`: pointer circling at 60 Hz, clicks, typing "hello g4").
+
+| | result |
+| :--- | :--- |
+| input events forwarded | 55–57/s, 0 lost (typed text echoes exactly) |
+| **input-to-screen latency** (iMac clock: event intercepted → frame showing it is on screen) | **avg ~35 ms, min ~24, max ~49** |
+| ui demo after "scale only when over budget" | all tiles sharp, 0.95–1.2 MB/s |
+
+Where the ~35 ms goes (estimated):
+- Network and host: ~5 ms (host frame start, render, encode, send).
+- Decode: ~1 ms.
+- Vsync pipeline: 17–33 ms. A decoded tile waits for the next draw (just after a vblank), then the swap waits for the following vblank.
+
+The doc's "< 5 ms round-trip feel" holds only for the pointer, which is drawn locally. Possible improvements:
+- Draw just before vblank instead of just after (~8 ms saved on average).
+- Turn vsync off (tearing).
+
+**Policy change:** motion tiles are downscaled only when sending them sharp would exceed the frame budget. Previously anything changing in 3 of 4 frames was scaled, which blurred small text updates.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

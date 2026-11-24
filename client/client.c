@@ -16,7 +16,12 @@
  *   GL_STORAGE_SHARED_APPLE, so the GPU reads tile memory over AGP when drawing. No
  *   glTexSubImage, so no copy and no waiting for the GPU (the glTexSubImage path, in git
  *   history before Milestone 3, blocked ~13 ms on some frames). Drawn as 345 quads.
- * Esc quits (polled with CGEventSourceKeyState), as do SIGINT/SIGTERM and --seconds.
+ * - Input (event tap, real-time): intercepts the iMac's keyboard and mouse at the session
+ *   level, swallows them so local apps (Finder, iTunes) don't react, and sends PKT_INPUT
+ *   to the host. The local cursor stays visible for zero-latency pointer feedback. Each
+ *   frame end names the newest input it reflects, so the display thread can time
+ *   input-to-screen latency on the iMac's own clock.
+ * Control-Option-Command-Q quits (Esc is forwarded now), as do SIGINT/SIGTERM and --seconds.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +45,10 @@
 #include "lz4.h"
 
 #define RECT GL_TEXTURE_RECTANGLE_EXT
-#define KEY_ESCAPE 53
+#define KEY_Q 12
+#define KEY_COMMAND 55
+#define KEY_OPTION 58
+#define KEY_CONTROL 59
 
 /* Tile slots are always TILE x TILE (edge tiles padded, protocol v2). */
 #define ATLAS_TILES 31                               /* 31 x 64 = 1984 <= max rect size 2046 */
@@ -130,6 +138,7 @@ typedef struct {
     uint8_t kind, codec;
     uint16_t idx, total;
     uint32_t frame;
+    uint32_t input_seq;                              /* Q_MARK: newest input this frame reflects */
     uint8_t *buf;
     CopyOp op;                                       /* Q_COPY, already in host byte order */
 } Ready;
@@ -231,7 +240,7 @@ static int n_copy_pending;
 
 static struct sockaddr_in host_addr;                  /* learned by the receive thread */
 static volatile int have_host_addr;
-static volatile uint32_t applied_frame;
+static volatile uint32_t applied_frame, applied_input_seq;
 
 static void send_feedback(int s) {
     if (!have_host_addr) return;
@@ -270,7 +279,7 @@ static void *decode_thread(void *arg) {
         }
         pthread_mutex_unlock(&rq_lock);
         if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); }
-        else { applied_frame = r.frame; send_feedback(fs); }
+        else { applied_frame = r.frame; if (r.input_seq) applied_input_seq = r.input_seq; send_feedback(fs); }
     }
 }
 
@@ -320,6 +329,10 @@ static void *receive_thread(void *arg) {
             } else if (h.type == PKT_FRAME_END) {
                 Ready e; memset(&e, 0, sizeof e);
                 e.kind = Q_MARK; e.frame = frame;
+                if (n >= (ssize_t)(sizeof h + sizeof(FrameEnd))) {
+                    FrameEnd fe; memcpy(&fe, pkt + sizeof h, sizeof fe);
+                    e.input_seq = ntohl(fe.input_seq);
+                }
                 enqueue(&e);
             } else if (h.type == PKT_TILES) {
                 size_t off = sizeof h;
@@ -353,6 +366,102 @@ static void *receive_thread(void *arg) {
     return NULL;
 }
 
+/* ---------------- input ---------------- */
+static CFMachPortRef tap;
+static uint32_t in_seq;                      /* last sequence number assigned */
+static InputEvent in_ring[INPUT_REDUNDANCY];
+static double in_sent_us[1024];              /* when each seq was captured, for latency */
+static int in_sock = -1;
+static volatile uint32_t in_events;
+
+static void send_input(const InputEvent *ev) {
+    in_ring[ev->seq % INPUT_REDUNDANCY] = *ev;
+    in_sent_us[ev->seq % 1024] = now_us();
+    in_events++;
+    if (!have_host_addr) return;
+    uint8_t buf[sizeof(PktHdr) + INPUT_REDUNDANCY * sizeof(InputEvent)];
+    int n = 0;
+    for (uint32_t s = ev->seq >= INPUT_REDUNDANCY ? ev->seq - INPUT_REDUNDANCY + 1 : 1; s <= ev->seq; s++) {
+        InputEvent e = in_ring[s % INPUT_REDUNDANCY];
+        e.seq = htonl(e.seq); e.time_us = htonl(e.time_us); e.keycode = htons(e.keycode);
+        e.x = (int16_t)htons((uint16_t)e.x); e.y = (int16_t)htons((uint16_t)e.y); e.flags = htonl(e.flags);
+        memcpy(buf + sizeof(PktHdr) + n++ * sizeof e, &e, sizeof e);
+    }
+    PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_INPUT, htonl(ev->seq), 0, htons((uint16_t)n) };
+    memcpy(buf, &h, sizeof h);
+    struct sockaddr_in to = host_addr;
+    sendto(in_sock, buf, sizeof h + n * sizeof(InputEvent), 0, (struct sockaddr *)&to, sizeof to);
+}
+
+static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *ref) {
+    (void)proxy; (void)ref;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        CGEventTapEnable(tap, true);
+        return event;
+    }
+    InputEvent e; memset(&e, 0, sizeof e);
+    CGPoint p = CGEventGetLocation(event);
+    e.x = (int16_t)p.x; e.y = (int16_t)p.y;
+    e.flags = (uint32_t)CGEventGetFlags(event);
+    switch (type) {
+    case kCGEventMouseMoved: case kCGEventLeftMouseDragged: case kCGEventRightMouseDragged:
+    case kCGEventOtherMouseDragged: e.type = IN_MOUSE_MOVE; break;
+    case kCGEventLeftMouseDown:  e.type = IN_MOUSE_DOWN; e.button = 0; break;
+    case kCGEventLeftMouseUp:    e.type = IN_MOUSE_UP;   e.button = 0; break;
+    case kCGEventRightMouseDown: e.type = IN_MOUSE_DOWN; e.button = 1; break;
+    case kCGEventRightMouseUp:   e.type = IN_MOUSE_UP;   e.button = 1; break;
+    case kCGEventOtherMouseDown: e.type = IN_MOUSE_DOWN; e.button = 2; break;
+    case kCGEventOtherMouseUp:   e.type = IN_MOUSE_UP;   e.button = 2; break;
+    case kCGEventScrollWheel:
+        e.type = IN_SCROLL;
+        e.y = (int16_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
+        e.x = (int16_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
+        break;
+    case kCGEventKeyDown: case kCGEventKeyUp: case kCGEventFlagsChanged:
+        e.keycode = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        e.type = type == kCGEventKeyDown ? IN_KEY_DOWN : type == kCGEventKeyUp ? IN_KEY_UP : IN_FLAGS;
+        if (type == kCGEventKeyDown && e.keycode == KEY_Q &&
+            (e.flags & (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) ==
+            (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) {
+            running = 0;                     /* Control-Option-Command-Q: quit, not forwarded */
+            return NULL;
+        }
+        break;
+    default:
+        return event;
+    }
+    e.seq = ++in_seq;
+    e.time_us = (uint32_t)now_us();
+    send_input(&e);
+    return NULL;                             /* swallow: local apps shouldn't react */
+}
+
+static void *input_thread(void *arg) {
+    (void)arg;
+    set_realtime(5000, 500);
+    in_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    CGEventMask mask = CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventLeftMouseDragged) |
+        CGEventMaskBit(kCGEventRightMouseDragged) | CGEventMaskBit(kCGEventOtherMouseDragged) |
+        CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp) |
+        CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventRightMouseUp) |
+        CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventOtherMouseUp) |
+        CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventKeyDown) |
+        CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
+    tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tap_callback, NULL);
+    if (!tap) {
+        printf("warning: no event tap (enable \"access for assistive devices\" in Universal Access); input not forwarded\n");
+        fflush(stdout);
+        return NULL;
+    }
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+    printf("input: event tap active (Control-Option-Command-Q quits)\n"); fflush(stdout);
+    while (running) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+    CGEventTapEnable(tap, false);
+    return NULL;
+}
+
 /* ---------------- display ---------------- */
 static CGLContextObj ctx;
 
@@ -383,8 +492,7 @@ static int setup_display(int *sw, int *sh) {
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, *sw, *sh, 0, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_DITHER);
-    CGDisplayHideCursor(d);
-    return 0;
+    return 0;                                /* local cursor stays visible: instant pointer feedback */
 }
 
 
@@ -436,12 +544,18 @@ int main(int argc, char **argv) {
     pthread_t rt, dt;
     pthread_create(&rt, NULL, receive_thread, NULL);
     pthread_create(&dt, NULL, decode_thread, NULL);
+    pthread_t it;
+    pthread_create(&it, NULL, input_thread, NULL);
 
     double start = now_us(), next_report = start + 1e6;
     uint32_t last_applied = 0, last_frames = 0, last_bytes = 0;
     uint64_t cb0, ct0; cpu_ticks(&cb0, &ct0);
     while (running) {
-        if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_ESCAPE)) break;
+        if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_Q) &&      /* backup for the tap */
+            CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_COMMAND) &&
+            CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_OPTION) &&
+            CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_CONTROL)) break;
+        uint32_t seq_drawn = applied_input_seq;  /* newest input whose effect this draw shows */
         glClear(GL_COLOR_BUFFER_BIT);
         {
             for (int k = 0; k < N_ATLAS; k++) {
@@ -490,12 +604,24 @@ int main(int argc, char **argv) {
         }
         CGLFlushDrawable(ctx);               /* blocks to vblank (swap interval 1) */
         frames_presented++;
+        static uint32_t seq_measured; static double lat_sum, lat_max, lat_min = 1e9; static int lat_n;
+        if (seq_drawn > seq_measured && seq_drawn <= in_seq && in_seq - seq_drawn < 1024) {
+            double lat = (now_us() - in_sent_us[seq_drawn % 1024]) / 1000.0;   /* captured -> on screen */
+            lat_sum += lat; lat_n++; if (lat > lat_max) lat_max = lat; if (lat < lat_min) lat_min = lat;
+            seq_measured = seq_drawn;
+        }
         double t = now_us();
         if (t >= next_report) {
             next_report += 1e6;
             uint64_t cb1, ct1; cpu_ticks(&cb1, &ct1);
             double sys_cpu = ct1 > ct0 ? 100.0 * (cb1 - cb0) / (ct1 - ct0) : 0; cb0 = cb1; ct0 = ct1;
             int scaled = 0; for (int i = 0; i < N_TILES; i++) scaled += tile_scale[i] != 0;
+            if (lat_n) {
+                printf("input: %u events/s | input-to-screen %d samples: avg %.1f ms, min %.1f, max %.1f\n",
+                       in_events, lat_n, lat_sum / lat_n, lat_min, lat_max);
+                lat_sum = lat_max = 0; lat_min = 1e9; lat_n = 0;
+            }
+            in_events = 0;
             printf("present %3u fps | cpu %3.0f%% | tiles %4u/s applied, %u dropped total (%u pool-empty) | "
                    "%5.2f MB/s | %3d tiles scaled | host frame %u, applied %u\n",
                    frames_presented - last_frames, sys_cpu, rx.tiles_applied - last_applied, rx.tiles_dropped,
@@ -510,6 +636,7 @@ int main(int argc, char **argv) {
     pthread_join(rt, NULL);
     pthread_mutex_lock(&rq_lock); pthread_cond_broadcast(&rq_cond); pthread_mutex_unlock(&rq_lock);
     pthread_join(dt, NULL);
+    pthread_join(it, NULL);
     printf("exit: %u frames presented, %u tiles applied, %u dropped, %u bad packets\n",
            frames_presented, rx.tiles_applied, rx.tiles_dropped, rx.bad_packets);
     return 0;

@@ -20,7 +20,8 @@
  *                  stop at FB_W), and source and destination lie within the screen.
  *   PKT_TILES:     PktHdr + n_chunks x (ChunkHdr + payload). A chunk is a slice of one
  *                  tile's encoded stream. Tiles of a frame are applied after its copies.
- *   PKT_FRAME_END: PktHdr only (n_chunks = datagrams sent this frame).
+ *   PKT_FRAME_END: PktHdr + FrameEnd: the newest input event this frame reflects, so
+ *                  the client can time input-to-screen latency.
  *
  * Client -> host datagrams (port BRIDGE_PORT_HOST on the Mac):
  *   PKT_FEEDBACK:  PktHdr + Feedback, whenever the client finishes applying a frame
@@ -28,6 +29,10 @@
  *                  frames in flight beyond `applied_frame`, so it slows down instead of
  *                  overrunning the G4.
  *   PKT_STATS:     PktHdr + ClientStats, about once per second.
+ *   PKT_INPUT:     PktHdr + n_chunks x InputEvent: keyboard and mouse from the iMac,
+ *                  sent as each event happens. Each datagram repeats the last few events
+ *                  (the host skips seq numbers it has seen), so a lost datagram doesn't
+ *                  lose a key-up and leave a key stuck.
  *
  * Loss handling: a tile whose chunks don't all arrive is dropped; a lost copy op leaves
  * the client's picture wrong. Either way the host's trickle refresh re-sends a few
@@ -39,7 +44,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      3         /* 3: scaled tiles, copy ops, feedback */
+#define BRIDGE_VERSION      4         /* 4: input events (3: scaled tiles, copies, feedback) */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -58,7 +63,12 @@
    8872 = six full fragments (6 x 1480 IP payload - 8 UDP header); a raw tile fits in one. */
 #define MAX_DATAGRAM 8872
 
-enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5 };
+enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6 };
+
+/* InputEvent.type */
+enum { IN_MOUSE_MOVE = 1, IN_MOUSE_DOWN = 2, IN_MOUSE_UP = 3, IN_SCROLL = 4,
+       IN_KEY_DOWN = 5, IN_KEY_UP = 6, IN_FLAGS = 7 };
+#define INPUT_REDUNDANCY 4     /* events repeated per PKT_INPUT datagram */
 
 /* ChunkHdr.codec: low nibble = encoding, high nibble = scale (0..MAX_SCALE). */
 enum { CODEC_RAW565 = 0, CODEC_LZ4_565 = 1 };
@@ -90,6 +100,20 @@ typedef struct {
     int16_t  dy;         /* source = destination shifted up by dy rows (y - dy) */
 } CopyOp;                /* 10 bytes */
 #define MAX_COPY_OPS 64
+
+typedef struct {
+    uint32_t input_seq;          /* newest InputEvent.seq whose effect is in this frame (0 = none) */
+} FrameEnd;
+
+typedef struct {
+    uint32_t seq;                /* increasing from 1 */
+    uint32_t time_us;            /* client clock, for latency measurement (wraps) */
+    uint8_t  type;               /* IN_* */
+    uint8_t  button;             /* mouse: 0 left, 1 right, 2 other */
+    uint16_t keycode;            /* Mac virtual key code (same on 10.5 and today) */
+    int16_t  x, y;               /* mouse position in screen pixels; IN_SCROLL: dx, dy lines */
+    uint32_t flags;              /* CGEventFlags (modifier state) */
+} InputEvent;                    /* 20 bytes */
 
 typedef struct {
     uint32_t applied_frame;      /* newest frame fully applied (copies + tiles decoded) */

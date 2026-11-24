@@ -1,8 +1,14 @@
 /* Mac host for the iMac G4 display bridge: demo frames, no screen capture yet.
  *
- *   G4Bridge [--dest 192.168.2.3] [--demo ui|static|video] [--seconds N] [--fps 60]
+ *   G4Bridge [--dest 192.168.2.3] [--demo ui|static|video|input] [--seconds N] [--fps 60]
  *            [--rate 90] [--trickle 6] [--dgram 8872] [--data DIR]
- *            [--no-flow] [--no-scale] [--no-copy] [--inflight 2]
+ *            [--no-flow] [--no-scale] [--no-copy] [--inflight 2] [--inject]
+ *
+ * Input from the iMac (PKT_INPUT) is echoed into the demo frame: a ring at the iMac's
+ * pointer and a panel with the last key and typed text, so the loop can be seen and timed
+ * without touching this Mac. --inject also posts the events to this Mac with CGEventPost
+ * (needs Accessibility permission for G4Bridge; off by default because, until there is a
+ * virtual display, the pointer and clicks would land on the real main display).
  *
  * Each frame:
  *  1. Flow control: wait until the client has applied all but --inflight frames
@@ -29,6 +35,8 @@
 #include <sys/socket.h>
 #include <mach/mach_time.h>
 #include <mach-o/dyld.h>
+#include <ApplicationServices/ApplicationServices.h>
+#include <CoreText/CoreText.h>
 #include "bridge_proto.h"
 #include "lz4.h"
 
@@ -105,6 +113,128 @@ static void hue(double h, int *r, int *g, int *b) {
     *r = (int)(v[i][0] * 255); *g = (int)(v[i][1] * 255); *b = (int)(v[i][2] * 255);
 }
 
+/* ---------------- input echo ---------------- */
+static struct {
+    int x, y, buttons;                 /* pointer and buttons held (bit per button) */
+    uint32_t flags, seq;               /* newest event applied */
+    char typed[64];                    /* last typed characters */
+    char last[96];                     /* description of the last event */
+    int have;
+} in;
+
+static char key_char(int keycode, uint32_t flags) {   /* US ANSI layout, printable keys only */
+    /* index = virtual key code: 0 a ... 35 p, 36 return, 37 l ... 48 tab, 49 space, 50 ` */
+    static const char plain[] = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.\0 `";
+    static const char shift[] = "ASDFHGZXCV\0BQWERYT!@#$^%+(&_*)}OU{IP\0LJ\"K:|<?NM>\0 ~";
+    if (keycode < 0 || keycode >= (int)sizeof plain - 1) return 0;
+    char c = (flags & kCGEventFlagMaskShift) ? shift[keycode] : plain[keycode];
+    return c >= ' ' ? c : 0;
+}
+
+static void apply_input(const InputEvent *e) {
+    in.have = 1; in.flags = e->flags; in.seq = e->seq;
+    switch (e->type) {
+    case IN_MOUSE_MOVE: in.x = e->x; in.y = e->y; break;
+    case IN_MOUSE_DOWN: in.x = e->x; in.y = e->y; in.buttons |= 1 << e->button;
+        snprintf(in.last, sizeof in.last, "mouse %d down at %d,%d", e->button, e->x, e->y); break;
+    case IN_MOUSE_UP: in.x = e->x; in.y = e->y; in.buttons &= ~(1 << e->button);
+        snprintf(in.last, sizeof in.last, "mouse %d up at %d,%d", e->button, e->x, e->y); break;
+    case IN_SCROLL: snprintf(in.last, sizeof in.last, "scroll %d,%d", e->x, e->y); break;
+    case IN_FLAGS: snprintf(in.last, sizeof in.last, "modifiers %08x (key %d)", e->flags, e->keycode); break;
+    case IN_KEY_DOWN: case IN_KEY_UP: {
+        char c = key_char(e->keycode, e->flags);
+        snprintf(in.last, sizeof in.last, "key %d %s%s%c%s", e->keycode, e->type == IN_KEY_DOWN ? "down" : "up",
+                 c ? " '" : "", c ? c : ' ', c ? "'" : "");
+        if (e->type == IN_KEY_DOWN) {
+            size_t n = strlen(in.typed);
+            if (e->keycode == 51) { if (n) in.typed[n - 1] = 0; }                 /* delete */
+            else if (c && !(e->flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl))) {
+                if (n >= sizeof in.typed - 1) { memmove(in.typed, in.typed + 1, n); n--; }
+                in.typed[n] = c; in.typed[n + 1] = 0;
+            }
+        }
+        break; }
+    }
+}
+
+static int inject;                      /* --inject: also post events to this Mac */
+static void inject_event(const InputEvent *e) {
+    CGEventRef ev = NULL;
+    CGPoint p = CGPointMake(e->x, e->y);
+    static const CGEventType down[3] = { kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown };
+    static const CGEventType up[3] = { kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp };
+    static const CGEventType drag[3] = { kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged };
+    int b = e->button > 2 ? 2 : e->button;
+    switch (e->type) {
+    case IN_MOUSE_MOVE: {
+        int held = in.buttons & 1 ? 0 : in.buttons & 2 ? 1 : in.buttons & 4 ? 2 : -1;
+        ev = CGEventCreateMouseEvent(NULL, held < 0 ? kCGEventMouseMoved : drag[held], p, held < 0 ? 0 : held); break; }
+    case IN_MOUSE_DOWN: ev = CGEventCreateMouseEvent(NULL, down[b], p, b); break;
+    case IN_MOUSE_UP:   ev = CGEventCreateMouseEvent(NULL, up[b], p, b); break;
+    case IN_SCROLL:     ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, e->y, e->x); break;
+    case IN_KEY_DOWN: case IN_KEY_UP:
+        ev = CGEventCreateKeyboardEvent(NULL, e->keycode, e->type == IN_KEY_DOWN); break;
+    case IN_FLAGS:
+        ev = CGEventCreate(NULL); if (ev) CGEventSetType(ev, kCGEventFlagsChanged); break;
+    }
+    if (!ev) return;
+    if (e->type >= IN_KEY_DOWN) CGEventSetFlags(ev, (CGEventFlags)e->flags);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+/* Text via CoreText into an alpha mask, blended onto cur in color c (RGB 0-255). */
+static void draw_text(int x, int y, const char *txt, double size, int r, int g, int b) {
+    int w = 900, h = (int)(size * 1.6);
+    static uint8_t mask[900 * 64];
+    if (h > 64) h = 64;
+    memset(mask, 0, sizeof mask);
+    CGContextRef cg = CGBitmapContextCreate(mask, w, h, 8, w, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+    if (!cg) return;
+    CTFontRef font = CTFontCreateWithName(CFSTR("Menlo"), size, NULL);
+    CFStringRef str = CFStringCreateWithCString(NULL, txt, kCFStringEncodingUTF8);
+    const void *keys[] = { kCTFontAttributeName }, *vals[] = { font };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef as = CFAttributedStringCreate(NULL, str ? str : CFSTR("?"), attrs);
+    CTLineRef line = CTLineCreateWithAttributedString(as);
+    CGContextSetTextPosition(cg, 2, size * 0.4);
+    CTLineDraw(line, cg);
+    CFRelease(line); CFRelease(as); CFRelease(attrs); if (str) CFRelease(str); CFRelease(font); CGContextRelease(cg);
+    for (int j = 0; j < h; j++) {            /* bitmap rows are top-down */
+        int py = y + j; if (py < 0 || py >= FB_H) continue;
+        for (int i = 0; i < w; i++) {
+            int a = mask[j * w + i], px = x + i;
+            if (!a || px < 0 || px >= FB_W) continue;
+            uint16_t v = ntohs(cur[py * FB_W + px]);
+            int br = (v >> 11) << 3, bg = ((v >> 5) & 63) << 2, bb = (v & 31) << 3;
+            cur[py * FB_W + px] = rgb565be(br + (r - br) * a / 255, bg + (g - bg) * a / 255, bb + (b - bb) * a / 255);
+        }
+    }
+}
+
+static void draw_input_overlay(void) {
+    const int ox = 24, oy = 640, ow = 820, oh = 200;
+    fill_rect(ox, oy, ow, oh, rgb565be(30, 34, 48));
+    fill_rect(ox, oy, ow, 2, rgb565be(90, 140, 255));
+    char line[160];
+    draw_text(ox + 12, oy + 10, "Input from the iMac G4", 18, 140, 180, 255);
+    snprintf(line, sizeof line, "pointer %4d,%-4d  buttons %s%s%s  event #%u", in.x, in.y,
+             in.buttons & 1 ? "L" : "-", in.buttons & 2 ? "R" : "-", in.buttons & 4 ? "O" : "-", in.seq);
+    draw_text(ox + 12, oy + 48, in.have ? line : "waiting for input (move the mouse or type on the iMac)", 15, 220, 220, 220);
+    snprintf(line, sizeof line, "last: %s", in.last);
+    draw_text(ox + 12, oy + 80, line, 15, 220, 220, 220);
+    snprintf(line, sizeof line, "typed: %s_", in.typed);
+    draw_text(ox + 12, oy + 120, line, 22, 255, 255, 160);
+    if (in.have) {                           /* echo ring at the iMac pointer (filled while pressed) */
+        for (int dy = -12; dy <= 12; dy++)
+            for (int dx = -12; dx <= 12; dx++) {
+                int d2 = dx * dx + dy * dy, px = in.x + dx, py = in.y + dy;
+                if (px < 0 || px >= FB_W || py < 0 || py >= FB_H) continue;
+                if ((d2 <= 144 && d2 >= 81) || (in.buttons && d2 < 81)) cur[py * FB_W + px] = rgb565be(255, 60, 60);
+            }
+    }
+}
+
 /* f = animation step (advances 60 per second of wall-clock time). */
 static void render_demo(const char *demo, uint32_t f) {
     size_t n = (size_t)FB_W * FB_H;
@@ -118,6 +248,7 @@ static void render_demo(const char *demo, uint32_t f) {
         return;
     }
     memcpy(cur, base_code, n * 2);
+    if (!strcmp(demo, "input")) { draw_input_overlay(); return; }
     if (!strcmp(demo, "ui")) {
         /* Scrolling log panel fed from the editor's text area, 2 px per step. The panel is
            64-px aligned horizontally so scroll detection can cover it with copy ops. */
@@ -138,6 +269,7 @@ static void render_demo(const char *demo, uint32_t f) {
         for (int j = 0; j < 18; j++) fill_rect(cx, cy + j, j * 2 / 3 + 1, 1, rgb565be(255, 255, 255));
     }
     draw_counter(f);
+    draw_input_overlay();
 }
 
 /* ---------------- tiles ---------------- */
@@ -357,23 +489,38 @@ static void send_copies(const CopyOp *ops, int n) {
     send_raw(buf, len);                 /* twice: a lost copy corrupts until refresh */
 }
 
-static void send_frame_end(void) {
+static void send_frame_end(uint32_t input_seq) {
     flush_dgram();
-    PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_FRAME_END, htonl(cur_frame), htons(dgram_seq), htons(dgram_seq) };
-    send_raw(&h, sizeof h);
+    struct { PktHdr h; FrameEnd fe; } __attribute__((packed)) m = {
+        { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_FRAME_END, htonl(cur_frame), htons(dgram_seq), htons(dgram_seq) },
+        { htonl(input_seq) } };
+    send_raw(&m, sizeof m);
 }
 
 /* ---------------- feedback ---------------- */
 static uint32_t client_applied;
+static uint32_t input_seen;             /* newest input seq applied (dedups the redundancy) */
+static int input_new;                   /* input arrived since the last frame was rendered */
 static int have_feedback;
 static ClientStats prev_cs; static int have_cs;
 
 static void poll_client(void) {
-    uint8_t in[256]; ssize_t r;
+    uint8_t in[512]; ssize_t r;
     while ((r = recv(sock, in, sizeof in, 0)) >= (ssize_t)sizeof(PktHdr)) {
         PktHdr h; memcpy(&h, in, sizeof h);
         if (ntohs(h.magic) != BRIDGE_MAGIC) continue;
-        if (h.type == PKT_FEEDBACK && r >= (ssize_t)(sizeof h + sizeof(Feedback))) {
+        if (h.type == PKT_INPUT) {
+            int n = ntohs(h.n_chunks);
+            for (int k = 0; k < n && (ssize_t)(sizeof h + (k + 1) * sizeof(InputEvent)) <= r; k++) {
+                InputEvent e; memcpy(&e, in + sizeof h + k * sizeof e, sizeof e);
+                e.seq = ntohl(e.seq); e.time_us = ntohl(e.time_us); e.keycode = ntohs(e.keycode);
+                e.x = (int16_t)ntohs((uint16_t)e.x); e.y = (int16_t)ntohs((uint16_t)e.y); e.flags = ntohl(e.flags);
+                if (e.seq <= input_seen && input_seen - e.seq < 1000000) continue;   /* already applied */
+                input_seen = e.seq; input_new = 1;
+                apply_input(&e);
+                if (inject) inject_event(&e);
+            }
+        } else if (h.type == PKT_FEEDBACK && r >= (ssize_t)(sizeof h + sizeof(Feedback))) {
             Feedback f; memcpy(&f, in + sizeof h, sizeof f);
             uint32_t a = ntohl(f.applied_frame);
             if (a > client_applied || !have_feedback) client_applied = a;
@@ -408,6 +555,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--no-flow")) { use_flow = 0; continue; }
         if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
         if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }
+        if (!strcmp(a, "--inject")) { inject = 1; continue; }
         if (!v) { fprintf(stderr, "option %s needs a value\n", a); return 1; }
         i++;
         if (!strcmp(a, "--dest")) dest_ip = v;
@@ -439,6 +587,8 @@ int main(int argc, char **argv) {
     memset(&dest, 0, sizeof dest);
     dest.sin_family = AF_INET; dest.sin_port = htons(BRIDGE_PORT_CLIENT);
     if (inet_pton(AF_INET, dest_ip, &dest.sin_addr) != 1) { fprintf(stderr, "bad --dest\n"); return 1; }
+    if (inject && !AXIsProcessTrusted())
+        printf("warning: --inject needs Accessibility permission for G4Bridge (System Settings > Privacy & Security > Accessibility)\n");
     printf("G4Bridge host: demo=%s -> %s:%d | %.0f fps max, %.0f Mbit/s, datagrams <= %d B | flow %s (%d in flight), "
            "scaling %s, scroll copies %s\n", demo, dest_ip, BRIDGE_PORT_CLIENT, fps, rate_mbps, (int)dgram_max,
            use_flow ? "on" : "off", inflight, use_scale ? "on" : "off", use_copy ? "on" : "off");
@@ -457,14 +607,18 @@ int main(int argc, char **argv) {
     double frame_budget = rate_bps / 8 / fps;           /* bytes per frame the wire can carry */
     int trickle_pos = 0;
     double avg_motion_bytes[MAX_SCALE + 1] = { 4000, 1200, 400 };   /* running per-tile estimates */
-    double interval = 1e6 / fps, start = now_us(), next_frame = start, next_report = start + 1e6;
+    double interval = 1e6 / fps, start = now_us(), next_frame = start, next_report = start + 1e6, last_frame_start = 0;
     struct { uint32_t frames, dirty, s1, s2, refine, trickle, deferred, ops; uint64_t enc, raw; double wait_us, encode_us; uint32_t rows; } st;
     memset(&st, 0, sizeof st);
     next_send_t = now_us();
 
     for (cur_frame = 1; ; cur_frame++) {
-        /* 1. pacing: frame clock, then flow control */
-        sleep_until(next_frame);
+        /* 1. pacing: frame clock (input starts a frame early, >= 4 ms after the last), then flow control */
+        while (now_us() < next_frame) {
+            poll_client();
+            if (input_new && now_us() - last_frame_start >= 4000) break;
+            usleep(500);
+        }
         double t_wait = now_us();
         if (use_flow && have_feedback) {
             while (cur_frame - 1 - client_applied >= (uint32_t)inflight && now_us() - t_wait < 250000) {
@@ -473,6 +627,9 @@ int main(int argc, char **argv) {
         }
         poll_client();
         double t_frame = now_us();
+        last_frame_start = t_frame;
+        uint32_t input_seq_this_frame = input_seen;
+        input_new = 0;
         st.wait_us += t_frame - t_wait;
         next_frame = (next_frame + interval < t_frame - interval) ? t_frame : next_frame + interval;
 
@@ -499,14 +656,16 @@ int main(int argc, char **argv) {
         st.ops += nops;
         double bytes = 0;
         int sent_trickle = 0;
-        /* One scale for every motion tile this frame, so neighbouring tiles match: 1/2 if the
-           estimate fits the frame budget after the static tiles, otherwise 1/4. */
+        /* Motion tiles are downscaled only when sending them sharp wouldn't fit the frame's
+           byte budget (small changes like text and pointer updates stay sharp). Then one scale
+           for all of them, so neighbouring tiles match: 1/2 if that fits, otherwise 1/4. */
         int n_motion = 0, n_static = 0;
         for (int i = 0; i < N_TILES; i++) if (dirty[i]) {
             if (use_scale && !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3) n_motion++; else n_static++;
         }
         double est_static = n_static * 1500.0;
-        int motion_sc = est_static + n_motion * avg_motion_bytes[1] <= frame_budget ? 1 : 2;
+        int motion_sc = est_static + n_motion * avg_motion_bytes[0] <= frame_budget ? 0
+                      : est_static + n_motion * avg_motion_bytes[1] <= frame_budget ? 1 : 2;
         double motion_bytes = 0; int motion_sent = 0;
         /* passes: 0 = static dirty tiles (full res), 1 = motion tiles (scaled),
                    2 = refinements of scaled tiles that stopped, 3 = trickle refresh */
@@ -535,14 +694,14 @@ int main(int argc, char **argv) {
                 model_update(i, sc);
                 st.raw += rawlen;
                 if (pass == 0) st.dirty++;
-                else if (pass == 1) { st.dirty++; if (sc == 1) st.s1++; else st.s2++; }
+                else if (pass == 1) { st.dirty++; if (sc == 1) st.s1++; else if (sc == 2) st.s2++; }
                 else if (pass == 2) st.refine++;
                 else st.trickle++;
             }
         }
         if (motion_sent) avg_motion_bytes[motion_sc] = 0.8 * avg_motion_bytes[motion_sc] + 0.2 * motion_bytes / motion_sent;
         st.enc += (uint64_t)bytes;
-        send_frame_end();
+        send_frame_end(input_seq_this_frame);
         st.frames++;
 
         double t = now_us();
