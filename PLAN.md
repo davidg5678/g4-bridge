@@ -175,7 +175,15 @@ To keep injected keys out of the user's apps, in injection runs the test window 
 - **First fix, insufficient:** wait (capped at 4 ms) while the decoder is mid-frame. I wrongly called the notches "gone" based on a few snapshots. The user still saw them on the real screen; snapshots sample single instants and can't prove an intermittent artifact is absent.
 - **Second fix, by construction:** the client **double-buffers** tile memory. The GPU draws only from the front copy. The decoder writes the back copy, copies included. The display swaps right after the GPU fence, and the decoder then syncs the tiles it changed into the other copy. When behind, it coalesces up to 3 frames per swap.
 - **Cost:** ~7,000 tiles/s synced in the test-window run (each scroll copy touches the whole log panel), iMac CPU 63–67% vs ~45–50%. It could be trimmed by replaying copy ops on the other copy instead of syncing whole tiles.
-- **Status:** awaiting the user's visual confirmation.
+- **Result:** the user confirmed the box edges look good.
+
+**Scrolling judder** (user: "a different kind of flicker"). Each stage was measured, and each had its own cause:
+- **Source:** the host resampled captures on its own 60 Hz clock, so frames were sent twice or skipped (scroll steps of 0 and 4 px). The test window animated on an NSTimer, and `minimumFrameInterval` = 1/60 dropped early frames. Fixed: one host frame per captured frame, the test window on a display link, interval 1/120. Every frame now steps exactly 2 px.
+- **iMac, double buffering:** the decoder waited for each swap (~500 ms/s idle), so frames bunched up (49–53 swaps/s).
+  - Triple buffering removed the wait, but the display then missed refreshes (54 fps). Redrawing all 345 tiles made the GPU fetch the whole screen over AGP (~11 ms), and the decoder now competed for memory bandwidth.
+  - Fixed: draw only when a new frame is ready, and only the tiles that changed, onto a preserved back buffer (`kCGLPFABackingStore`). Now 58–60 swaps/s, 0–1 frames superseded/s, 0 drift mismatches.
+- **Cost:** iMac CPU ~70% on the test window, mostly syncing the 3 copies. Each scroll copy marks the whole panel changed.
+- **Status:** awaiting the user's visual check.
 
 **Menu bar flicker** (reported by the user): the captured frames' top tile row changes only 0–4 tiles/s and never reverts to a recent state, so it isn't in the source. To be confirmed whether it was the iMac (tearing, which double buffering addresses) or the Mac's own menu bar.
 
