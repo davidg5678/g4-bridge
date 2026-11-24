@@ -19,8 +19,10 @@ uint32_t vdisplay_create(int w, int h, double hz);
 /* Global bounds of the virtual display (for injecting pointer events onto it). */
 CGRect vdisplay_bounds(void);
 
-/* Opens an animated test window covering the virtual display (main thread). */
-void test_window_open(uint32_t display_id);
+/* Opens an animated test window covering the virtual display. With take_focus, G4Bridge
+   activates and makes it the key window, so injected keystrokes land there and not in
+   whatever app the user had focused. It shows the clicks and keys it receives. */
+void test_window_open(uint32_t display_id, int take_focus);
 
 /* Starts capturing display_id at w x h, up to fps. Blocks until the stream runs.
    Returns 0 on success; on failure prints why (e.g. Screen Recording not allowed). */

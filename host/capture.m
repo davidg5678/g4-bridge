@@ -61,9 +61,25 @@ CGRect vdisplay_bounds(void) { return vdisplay ? CGDisplayBounds(vdisplay.displa
 /* ---- test window: animated content on the virtual display ---- */
 @interface TestView : NSView
 @property (nonatomic) uint64_t tick;
+@property (nonatomic) int clicks;
+@property (nonatomic) NSPoint lastClick;
+@property (nonatomic, strong) NSMutableString *typed;
 @end
 @implementation TestView
 - (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+- (void)mouseDown:(NSEvent *)e {               /* injected clicks land here: show them */
+    self.clicks++;
+    self.lastClick = [self convertPoint:e.locationInWindow fromView:nil];
+    [self.window makeFirstResponder:self];
+}
+- (void)keyDown:(NSEvent *)e {                  /* injected keys land here (window is key) */
+    if (!self.typed) self.typed = [NSMutableString string];
+    if (e.keyCode == 51) { if (self.typed.length) [self.typed deleteCharactersInRange:NSMakeRange(self.typed.length - 1, 1)]; }
+    else if (e.characters) [self.typed appendString:e.characters];
+    if (self.typed.length > 60) [self.typed deleteCharactersInRange:NSMakeRange(0, self.typed.length - 60)];
+}
 - (void)drawRect:(NSRect)r {
     (void)r;
     NSRect b = self.bounds;
@@ -96,10 +112,27 @@ CGRect vdisplay_bounds(void) { return vdisplay ? CGDisplayBounds(vdisplay.displa
         [s drawAtPoint:NSMakePoint(panel.origin.x + 12, y) withAttributes:mono];
     }
     [NSGraphicsContext restoreGraphicsState];
+    /* what injection delivered to this window */
+    NSDictionary *inj = @{ NSFontAttributeName: [NSFont monospacedSystemFontOfSize:20 weight:NSFontWeightMedium],
+                           NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1 green:0.9 blue:0.5 alpha:1] };
+    [[NSString stringWithFormat:@"clicks received: %d   last at %.0f,%.0f", self.clicks, self.lastClick.x, self.lastClick.y]
+        drawAtPoint:NSMakePoint(40, 700) withAttributes:inj];
+    [[NSString stringWithFormat:@"keys received: %@_", self.typed ? self.typed : @""] drawAtPoint:NSMakePoint(40, 740) withAttributes:inj];
+    if (self.clicks) {
+        [[NSColor colorWithCalibratedRed:1 green:0.3 blue:0.3 alpha:1] setFill];
+        NSRectFill(NSMakeRect(self.lastClick.x - 6, self.lastClick.y - 6, 12, 12));
+    }
 }
 @end
 
+@interface KeyWindow : NSWindow        /* borderless windows can't become key by default */
+@end
+@implementation KeyWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+@end
+
 static NSWindow *test_window;
+static int test_window_focus;
 static void test_window_try(uint32_t display_id, int attempts_left) {
     NSScreen *target = nil;
     for (NSScreen *s in [NSScreen screens])
@@ -111,20 +144,27 @@ static void test_window_try(uint32_t display_id, int attempts_left) {
         else fprintf(stderr, "virtual display's NSScreen not found; no test window\n");
         return;
     }
-    test_window = [[NSWindow alloc] initWithContentRect:target.frame styleMask:NSWindowStyleMaskBorderless
+    test_window = [[KeyWindow alloc] initWithContentRect:target.frame styleMask:NSWindowStyleMaskBorderless
                                                 backing:NSBackingStoreBuffered defer:NO screen:target];
     [test_window setFrame:target.frame display:NO];
     TestView *v = [[TestView alloc] initWithFrame:NSMakeRect(0, 0, target.frame.size.width, target.frame.size.height)];
     test_window.contentView = v;
     test_window.opaque = YES;
-    [test_window orderFrontRegardless];
+    if (test_window_focus) {            /* injected keys go to the focused app: make it this window */
+        [NSApp activateIgnoringOtherApps:YES];
+        [test_window makeKeyAndOrderFront:nil];
+        [test_window makeFirstResponder:v];
+    } else {
+        [test_window orderFrontRegardless];
+    }
     [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
         (void)t; v.tick++; [v setNeedsDisplay:YES];
     }];
     printf("test window open on the virtual display\n"); fflush(stdout);
 }
 
-void test_window_open(uint32_t display_id) {   /* runs once the app's run loop is going */
+void test_window_open(uint32_t display_id, int take_focus) {   /* runs once the app's run loop is going */
+    test_window_focus = take_focus;
     dispatch_async(dispatch_get_main_queue(), ^{ test_window_try(display_id, 40); });
 }
 

@@ -724,8 +724,14 @@ int main(int argc, char **argv) {
     memset(&dest, 0, sizeof dest);
     dest.sin_family = AF_INET; dest.sin_port = htons(BRIDGE_PORT_CLIENT);
     if (inet_pton(AF_INET, dest_ip, &dest.sin_addr) != 1) { fprintf(stderr, "bad --dest\n"); return 1; }
-    if (inject && !AXIsProcessTrusted())
-        printf("warning: --inject needs Accessibility permission for G4Bridge (System Settings > Privacy & Security > Accessibility)\n");
+    if (inject) {   /* asks macOS to show its Accessibility prompt if G4Bridge isn't allowed yet */
+        const void *k[] = { kAXTrustedCheckOptionPrompt }, *v[] = { kCFBooleanTrue };
+        CFDictionaryRef o = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        int trusted = AXIsProcessTrustedWithOptions(o);
+        CFRelease(o);
+        printf("inject: %s\n", trusted ? "Accessibility allowed" :
+               "NOT allowed yet: enable G4Bridge in System Settings > Privacy & Security > Accessibility (events are dropped until then)");
+    }
     screen_source = !strcmp(source, "screen");
     printf("G4Bridge host: %s=%s -> %s:%d | %.0f fps max, %.0f Mbit/s, datagrams <= %d B | flow %s (%d in flight), "
            "scaling %s, scroll copies %s\n", screen_source ? "source" : "demo", screen_source ? "virtual display" : demo, dest_ip, BRIDGE_PORT_CLIENT, fps, rate_mbps, (int)dgram_max,
@@ -751,7 +757,7 @@ int main(int argc, char **argv) {
         inject_ox = b.origin.x; inject_oy = b.origin.y;
         printf("virtual display %u: %.0fx%.0f at %.0f,%.0f in the desktop arrangement\n",
                vid, b.size.width, b.size.height, b.origin.x, b.origin.y);
-        if (test_window) test_window_open(vid);
+        if (test_window) test_window_open(vid, inject);
         if (capture_start(vid, FB_W, FB_H, (int)fps)) return 4;
         printf("capturing the virtual display\n");
         pthread_t t;
