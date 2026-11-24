@@ -5,8 +5,10 @@
  *
  * Screen: FB_W x FB_H, divided into TILE x TILE tiles (the last row is shorter).
  * Pixels: RGB565, stored as big-endian 16-bit values (native on the G4, uploaded with
- * GL_RGB + GL_UNSIGNED_SHORT_5_6_5). A tile's pixel stream is its rows, top to bottom,
- * tile_w * 2 bytes each, with no padding.
+ * GL_RGB + GL_UNSIGNED_SHORT_5_6_5). A tile's pixel stream is always a full TILE x TILE
+ * block: 64 rows of 64 pixels (128 bytes), top to bottom. Tiles on the right and bottom
+ * edges are padded with zero pixels beyond the screen, so every tile has the same layout
+ * and the client can use its tile memory directly as texture memory.
  *
  * Host -> client datagrams (port BRIDGE_PORT_CLIENT on the iMac):
  *   PKT_TILES:     PktHdr, then n_chunks x (ChunkHdr + payload bytes). A chunk is a
@@ -28,7 +30,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      1
+#define BRIDGE_VERSION      2   /* 2: tiles always padded to 64x64 */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 

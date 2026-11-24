@@ -1,6 +1,6 @@
 /* iMac G4 display-bridge client.
  *
- *   client [--seconds N] [--snapshot SECS PATH]
+ *   client [--seconds N] [--snapshot SECS PATH] [--upload agp|copy]
  *
  * Threads:
  * - Receive (real-time, big socket buffer): reassembles tile chunks into buffers from a
@@ -8,8 +8,12 @@
  * - Decode (precedence -4, just below the display): LZ4 RGB565 straight into the tile's
  *   slot in a tile-major framebuffer, then marks the tile dirty. No intermediate copies.
  * - Main/display (normal priority): full-screen CGL on the captured display, synced to
- *   vblank; uploads dirty tiles from their slots with glTexSubImage2D, draws one quad.
- *   (As a real-time thread, its vblank wait starved the decoder.)
+ *   vblank. (As a real-time thread, its vblank wait starved the decoder.)
+ *     --upload agp (default): the tile slots ARE the textures. 12 "atlas" textures of
+ *       31 tiles each use client storage + GL_STORAGE_SHARED_APPLE, so the GPU reads
+ *       tile memory over AGP when drawing. No glTexSubImage, so no copy and no waiting
+ *       for the GPU (copy mode blocked ~13 ms on some frames). Drawn as 345 quads.
+ *     --upload copy: one screen-sized texture; dirty tiles copied with glTexSubImage2D.
  * Esc quits (polled with CGEventSourceKeyState), as do SIGINT/SIGTERM and --seconds.
  */
 #include <stdio.h>
@@ -36,12 +40,17 @@
 #define RECT GL_TEXTURE_RECTANGLE_EXT
 #define KEY_ESCAPE 53
 
+/* Tile slots are always TILE x TILE (edge tiles padded, protocol v2). */
+#define ATLAS_TILES 31                               /* 31 x 64 = 1984 <= max rect size 2046 */
+#define N_ATLAS ((N_TILES + ATLAS_TILES - 1) / ATLAS_TILES)   /* 12 */
+#define N_SLOTS (N_ATLAS * ATLAS_TILES)
+
 static inline int tile_w(int i) { int x0 = (i % TILES_X) * TILE; return FB_W - x0 < TILE ? FB_W - x0 : TILE; }
 static inline int tile_h(int i) { int y0 = (i / TILES_X) * TILE; return FB_H - y0 < TILE ? FB_H - y0 : TILE; }
 
 /* ---------------- shared state ---------------- */
-/* Tile-major framebuffer: tile i's pixels are contiguous (tile_w(i) per row), which is
-   exactly LZ4's output layout, so tiles decode in place and upload from there. */
+/* Tile-major framebuffer: tile i is a contiguous 64x64 block, exactly LZ4's output
+   layout, so tiles decode in place. In agp mode this memory is also the texture memory. */
 static uint16_t *tiles;
 #define TILE_SLOT(i) (tiles + (size_t)(i) * TILE * TILE)
 static uint8_t dirty[N_TILES];
@@ -54,6 +63,13 @@ static struct {
 } rx;
 static volatile uint32_t frames_presented, upload_us, upload_max_us, slow_uploads;
 static volatile uint32_t upload_max_cpu_us, upload_max_tiles;   /* for the worst frame each second */
+
+static void cpu_ticks(uint64_t *busy, uint64_t *total) {   /* whole machine */
+    host_cpu_load_info_data_t li; mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+    host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&li, &n);
+    *busy = (uint64_t)li.cpu_ticks[CPU_STATE_USER] + li.cpu_ticks[CPU_STATE_SYSTEM] + li.cpu_ticks[CPU_STATE_NICE];
+    *total = *busy + li.cpu_ticks[CPU_STATE_IDLE];
+}
 
 /* CPU time this thread has used: wall time minus this = time preempted or blocked. */
 static double thread_cpu_us(void) {
@@ -154,7 +170,7 @@ static void handle_chunk(uint32_t frame, const ChunkHdr *c, const uint8_t *data)
 
 /* ---------------- decode thread ---------------- */
 static void apply_tile(const Ready *r) {
-    int i = r->idx, raw = tile_w(i) * tile_h(i) * 2;
+    int i = r->idx, raw = TILE_MAX_BYTES;
     uint16_t *dst = TILE_SLOT(i);
     if (r->codec == CODEC_RAW565) {
         if (r->total != raw) { rx.tiles_dropped++; return; }
@@ -170,6 +186,8 @@ static void apply_tile(const Ready *r) {
     pthread_mutex_unlock(&dirty_lock);
     rx.tiles_applied++;
 }
+
+static int use_agp = 1;
 
 static void *decode_thread(void *arg) {
     (void)arg;
@@ -288,14 +306,13 @@ static void upload_dirty(void) {
     pthread_mutex_unlock(&dirty_lock);
     if (!count) return;
     double t0 = now_us(), c0 = thread_cpu_us();
-    int row_len = -1;
-    for (int i = 0; i < N_TILES; i++) {
-        if (!snap[i]) continue;
-        int tw = tile_w(i);
-        if (tw != row_len) { glPixelStorei(GL_UNPACK_ROW_LENGTH, tw); row_len = tw; }
-        glTexSubImage2D(RECT, 0, (i % TILES_X) * TILE, (i / TILES_X) * TILE, tw, tile_h(i),
-                        GL_RGB, GL_UNSIGNED_SHORT_5_6_5, TILE_SLOT(i));
-    }
+    if (!use_agp)
+        for (int i = 0; i < N_TILES; i++) {
+            if (!snap[i]) continue;
+            glTexSubImage2D(RECT, 0, (i % TILES_X) * TILE, (i / TILES_X) * TILE, tile_w(i), tile_h(i),
+                            GL_RGB, GL_UNSIGNED_SHORT_5_6_5, TILE_SLOT(i));
+        }
+    /* agp mode: nothing to do; the GPU reads the tile memory directly at draw time. */
     uint32_t dt = (uint32_t)(now_us() - t0);
     upload_us += dt;
     if (dt > upload_max_us) { upload_max_us = dt; upload_max_cpu_us = (uint32_t)(thread_cpu_us() - c0); upload_max_tiles = count; }
@@ -307,12 +324,14 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--snapshot") && i + 2 < argc) { snap_at = atof(argv[++i]); snap_path = argv[++i]; }
+        else if (!strcmp(argv[i], "--upload") && i + 1 < argc) use_agp = strcmp(argv[++i], "copy") != 0;
     }
 
-    tiles = valloc((size_t)N_TILES * TILE * TILE * 2);
+    tiles = valloc((size_t)N_SLOTS * TILE * TILE * 2);
+    memset(tiles, 0, (size_t)N_SLOTS * TILE * TILE * 2);
     for (int i = 0; i < N_TILES; i++) {      /* dark checkerboard until data arrives */
         uint16_t c = ((i % TILES_X) ^ (i / TILES_X)) & 1 ? 0x2104 : 0x1082;
-        for (int k = 0; k < tile_w(i) * tile_h(i); k++) TILE_SLOT(i)[k] = c;
+        for (int k = 0; k < TILE * TILE; k++) TILE_SLOT(i)[k] = c;
         dirty[i] = 1;
     }
     pool_mem = valloc((size_t)NBUF * TBUF);
@@ -321,17 +340,32 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
     int sw, sh;
     if (setup_display(&sw, &sh)) return 1;
-    printf("display %dx%d, %s\n", sw, sh, glGetString(GL_RENDERER)); fflush(stdout);
+    printf("display %dx%d, %s, upload mode %s\n", sw, sh, glGetString(GL_RENDERER), use_agp ? "agp" : "copy");
+    fflush(stdout);
 
-    GLuint tex; glGenTextures(1, &tex);
-    glEnable(RECT); glBindTexture(RECT, tex);
-    glTexParameteri(RECT, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(RECT, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(RECT, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(RECT, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    GLuint tex[N_ATLAS];
+    glEnable(RECT);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-    glTexImage2D(RECT, 0, GL_RGB5, FB_W, FB_H, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, TILE);
+    glGenTextures(use_agp ? N_ATLAS : 1, tex);
+    for (int k = 0; k < (use_agp ? N_ATLAS : 1); k++) {
+        glBindTexture(RECT, tex[k]);
+        glTexParameteri(RECT, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(RECT, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(RECT, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(RECT, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (use_agp) {
+            uint16_t *mem = TILE_SLOT(k * ATLAS_TILES);
+            glTextureRangeAPPLE(RECT, ATLAS_TILES * TILE * TILE * 2, mem);
+            glTexParameteri(RECT, GL_TEXTURE_STORAGE_HINT_APPLE, GL_STORAGE_SHARED_APPLE);
+            glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_TRUE);
+            glTexImage2D(RECT, 0, GL_RGB5, TILE, ATLAS_TILES * TILE, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, mem);
+        } else {
+            glTexImage2D(RECT, 0, GL_RGB5, FB_W, FB_H, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+        }
+    }
+    if (glGetError()) printf("warning: GL error during texture setup\n");
 
     pthread_t rt, dt;
     pthread_create(&rt, NULL, receive_thread, NULL);
@@ -339,16 +373,33 @@ int main(int argc, char **argv) {
 
     double start = now_us(), next_report = start + 1e6;
     uint32_t last_applied = 0, last_frames = 0, last_bytes = 0;
+    uint64_t cb0, ct0; cpu_ticks(&cb0, &ct0);
     while (running) {
         if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, KEY_ESCAPE)) break;
         upload_dirty();
         glClear(GL_COLOR_BUFFER_BIT);
-        glBegin(GL_QUADS);
-        glTexCoord2i(0, 0);       glVertex2i(0, 0);
-        glTexCoord2i(FB_W, 0);    glVertex2i(FB_W, 0);
-        glTexCoord2i(FB_W, FB_H); glVertex2i(FB_W, FB_H);
-        glTexCoord2i(0, FB_H);    glVertex2i(0, FB_H);
-        glEnd();
+        if (use_agp) {
+            for (int k = 0; k < N_ATLAS; k++) {
+                glBindTexture(RECT, tex[k]);
+                glBegin(GL_QUADS);
+                for (int i = k * ATLAS_TILES; i < (k + 1) * ATLAS_TILES && i < N_TILES; i++) {
+                    int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, w = tile_w(i), h = tile_h(i);
+                    int ty = (i - k * ATLAS_TILES) * TILE;
+                    glTexCoord2i(0, ty);     glVertex2i(x0, y0);
+                    glTexCoord2i(w, ty);     glVertex2i(x0 + w, y0);
+                    glTexCoord2i(w, ty + h); glVertex2i(x0 + w, y0 + h);
+                    glTexCoord2i(0, ty + h); glVertex2i(x0, y0 + h);
+                }
+                glEnd();
+            }
+        } else {
+            glBegin(GL_QUADS);
+            glTexCoord2i(0, 0);       glVertex2i(0, 0);
+            glTexCoord2i(FB_W, 0);    glVertex2i(FB_W, 0);
+            glTexCoord2i(FB_W, FB_H); glVertex2i(FB_W, FB_H);
+            glTexCoord2i(0, FB_H);    glVertex2i(0, FB_H);
+            glEnd();
+        }
         if (snap_path && (now_us() - start) > snap_at * 1e6) {   /* what's on screen, as a PPM */
             static uint8_t px[FB_W * FB_H * 3];
             glReadPixels(0, 0, FB_W, FB_H, GL_RGB, GL_UNSIGNED_BYTE, px);
@@ -365,9 +416,11 @@ int main(int argc, char **argv) {
         double t = now_us();
         if (t >= next_report) {
             next_report += 1e6;
-            printf("present %3u fps | tiles %4u/s applied, %u dropped total (%u pool-empty) | %5.2f MB/s | "
+            uint64_t cb1, ct1; cpu_ticks(&cb1, &ct1);
+            double sys_cpu = ct1 > ct0 ? 100.0 * (cb1 - cb0) / (ct1 - ct0) : 0; cb0 = cb1; ct0 = ct1;
+            printf("present %3u fps | cpu %3.0f%% | tiles %4u/s applied, %u dropped total (%u pool-empty) | %5.2f MB/s | "
                    "worst upload %4.1f ms (%4.1f ms on-CPU, %u tiles), %u frames >8 ms | host frame %u\n",
-                   frames_presented - last_frames, rx.tiles_applied - last_applied, rx.tiles_dropped,
+                   frames_presented - last_frames, sys_cpu, rx.tiles_applied - last_applied, rx.tiles_dropped,
                    rx.pool_empty, (rx.bytes - last_bytes) / 1e6, upload_max_us / 1000.0, upload_max_cpu_us / 1000.0,
                    upload_max_tiles, slow_uploads, rx.last_frame);
             fflush(stdout);

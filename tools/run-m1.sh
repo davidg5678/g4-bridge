@@ -1,13 +1,13 @@
 #!/bin/sh
-# Milestone 1 end-to-end run: client full-screen on the iMac, demo host on this Mac.
-#   tools/run-m1.sh [ui|static|video] [seconds]
+# End-to-end run: client full-screen on the iMac, demo host on this Mac.
+#   [CLIENT_ARGS="--upload copy"] tools/run-m1.sh [ui|static|video] [seconds]
 set -e
 cd "$(dirname "$0")/.."
 DEMO=${1:-ui}; SECS=${2:-20}
 case "$SECS" in ''|*[!0-9]*|0) echo "seconds must be a positive integer" >&2; exit 1;; esac
 mkdir -p build/logs
 rm -f build/logs/host.log build/logs/client.log   # open --stdout appends
-ssh imac "cd bridge && ./client --seconds $((SECS + 4)) --snapshot $((SECS / 2 + 3)) /tmp/g4snap.ppm" > build/logs/client.log 2>&1 &
+ssh imac "cd bridge && ./client --seconds $((SECS + 4)) --snapshot $((SECS / 2 + 3)) /tmp/g4snap.ppm $CLIENT_ARGS" > build/logs/client.log 2>&1 &
 CLIENT=$!
 sleep 3
 # Launch via LaunchServices so G4Bridge is its own app for privacy prompts.

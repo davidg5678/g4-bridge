@@ -262,11 +262,12 @@ int main(int argc, char **argv) {
             if (!send_it[i]) continue;
             int tx = i % TILES_X, ty = i / TILES_X, x0 = tx * TILE, y0 = ty * TILE;
             int tw = FB_W - x0 < TILE ? FB_W - x0 : TILE, th = FB_H - y0 < TILE ? FB_H - y0 : TILE;
+            if (tw < TILE || th < TILE) memset(raw, 0, sizeof raw);   /* edge tiles: pad to 64x64 */
             for (int r = 0; r < th; r++) {
-                memcpy(raw + r * tw * 2, cur + (y0 + r) * FB_W + x0, tw * 2);
+                memcpy(raw + r * TILE * 2, cur + (y0 + r) * FB_W + x0, tw * 2);
                 memcpy(sent + (y0 + r) * FB_W + x0, cur + (y0 + r) * FB_W + x0, tw * 2);
             }
-            int rawlen = tw * th * 2;
+            int rawlen = TILE_MAX_BYTES;
             double te = now_us();
             int n = LZ4_compress_default((const char *)raw, (char *)enc, rawlen, sizeof enc);
             rep_encode_us += now_us() - te;
