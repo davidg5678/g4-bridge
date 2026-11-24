@@ -250,6 +250,7 @@ static pthread_cond_t flip_cond = PTHREAD_COND_INITIALIZER;
 static int flip_req;
 static volatile uint32_t back_input_seq, front_input_seq;   /* newest input each copy reflects */
 static volatile uint32_t flips, sync_tiles, coalesced;
+static volatile double busy_us, flipwait_us, sync_us;   /* decoder time split, per report */
 
 static struct sockaddr_in host_addr;                  /* learned by the receive thread */
 static volatile int have_host_addr;
@@ -280,9 +281,10 @@ static void *decode_thread(void *arg) {
         Ready r = rq[rq_tail % RQ];
         rq_tail++;
         if (r.kind == Q_MARK) marks_queued--;
+        double t_item = now_us();
         pthread_mutex_unlock(&rq_lock);
-        if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); }
-        else if (r.kind == Q_COPY) apply_copy(&r.op);
+        if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); busy_us += now_us() - t_item; }
+        else if (r.kind == Q_COPY) { apply_copy(&r.op); busy_us += now_us() - t_item; }
         else {
             applied_frame = r.frame; if (r.input_seq) back_input_seq = r.input_seq; send_feedback(fs);
             /* More complete frames already queued (falling behind)? Apply them too before
@@ -290,10 +292,12 @@ static void *decode_thread(void *arg) {
             static int since_flip;
             if (marks_queued > 0 && ++since_flip < 3) { coalesced++; continue; }
             since_flip = 0;
+            double t_w = now_us();
             pthread_mutex_lock(&flip_lock);
             flip_req = 1;
             while (flip_req && running) pthread_cond_wait(&flip_cond, &flip_lock);
             pthread_mutex_unlock(&flip_lock);
+            double t_s = now_us(); flipwait_us += t_s - t_w;
             int b = 1 - front, f = front, n = 0;      /* bring the new back copy up to date */
             for (int i = 0; i < N_TILES; i++) if (touched[i]) {
                 memcpy(TILE_SLOT(b, i), TILE_SLOT(f, i), TILE_MAX_BYTES);
@@ -301,6 +305,7 @@ static void *decode_thread(void *arg) {
                 touched[i] = 0; n++;
             }
             sync_tiles += n;
+            sync_us += now_us() - t_s;
             if (r.frame % VERIFY_EVERY == 0 && have_host_addr) {   /* state right after this frame */
                 static uint8_t vbuf[sizeof(PktHdr) + N_TILES * 5];
                 PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_VERIFY, htonl(r.frame), 0, htons(N_TILES) };
@@ -499,6 +504,28 @@ static void *input_thread(void *arg) {
 /* ---------------- display ---------------- */
 static CGLContextObj ctx;
 
+/* --windows (diagnostic): on-screen windows at or above the main menu level, i.e. anything
+   that might be drawn over the captured display. */
+static void list_windows(void) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    printf("windows (shielding level %d):\n", (int)CGShieldingWindowLevel());
+    if (!list) { printf("  (no window list)\n"); return; }
+    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+        CFDictionaryRef w = CFArrayGetValueAtIndex(list, i);
+        int layer = 0; CFNumberGetValue(CFDictionaryGetValue(w, kCGWindowLayer), kCFNumberIntType, &layer);
+        if (layer < kCGMainMenuWindowLevel) continue;
+        char owner[128] = "?";
+        CFStringRef o = CFDictionaryGetValue(w, kCGWindowOwnerName);
+        if (o) CFStringGetCString(o, owner, sizeof owner, kCFStringEncodingUTF8);
+        CGRect b = CGRectZero;
+        CFDictionaryRef bd = CFDictionaryGetValue(w, kCGWindowBounds);
+        if (bd) CGRectMakeWithDictionaryRepresentation(bd, &b);
+        printf("  layer %11d  %-24s %5.0f,%-4.0f %4.0fx%-4.0f\n", layer, owner, b.origin.x, b.origin.y, b.size.width, b.size.height);
+    }
+    CFRelease(list);
+    fflush(stdout);
+}
+
 static void release_display(void) {
     if (ctx) { CGLSetCurrentContext(NULL); CGLClearDrawable(ctx); CGLDestroyContext(ctx); ctx = NULL; }
     CGReleaseAllDisplays();
@@ -531,13 +558,14 @@ static int setup_display(int *sw, int *sh) {
 
 
 int main(int argc, char **argv) {
-    int use_input = 0;
+    int use_input = 0; double list_windows_at = 0;
     double seconds = 0, snap_at = -1; const char *snap_path = NULL; int snap_count = 1, snap_done = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--snapshot") && i + 2 < argc) { snap_at = atof(argv[++i]); snap_path = argv[++i]; }
         else if (!strcmp(argv[i], "--snapshots") && i + 1 < argc) snap_count = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--input")) use_input = 1;
+        else if (!strcmp(argv[i], "--windows")) list_windows_at = 3;
     }
 
     for (int b = 0; b < 2; b++) {
@@ -656,6 +684,7 @@ int main(int argc, char **argv) {
             seq_measured = seq_drawn;
         }
         double t = now_us();
+        if (list_windows_at > 0 && t - start > list_windows_at * 1e6) { list_windows(); list_windows_at = 0; }
         if (t >= next_report) {
             next_report += 1e6;
             uint64_t cb1, ct1; cpu_ticks(&cb1, &ct1);
@@ -667,8 +696,9 @@ int main(int argc, char **argv) {
                 lat_sum = lat_max = 0; lat_min = 1e9; lat_n = 0;
             }
             in_events = 0;
-            printf("buffers: %u swaps/s, %u tiles synced/s, %u frames coalesced\n", flips, sync_tiles, coalesced);
-            flips = sync_tiles = coalesced = 0;
+            printf("buffers: %u swaps/s, %u tiles synced/s, %u frames coalesced | decoder ms/s: work %.0f, "
+                   "waiting for swap %.0f, syncing %.0f\n", flips, sync_tiles, coalesced, busy_us / 1000, flipwait_us / 1000, sync_us / 1000);
+            flips = sync_tiles = coalesced = 0; busy_us = flipwait_us = sync_us = 0;
             printf("present %3u fps | cpu %3.0f%% | tiles %4u/s applied, %u dropped total (%u pool-empty) | "
                    "%5.2f MB/s | %3d tiles scaled | host frame %u, applied %u\n",
                    frames_presented - last_frames, sys_cpu, rx.tiles_applied - last_applied, rx.tiles_dropped,

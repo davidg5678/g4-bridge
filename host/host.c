@@ -601,6 +601,8 @@ static double seconds = 0, fps = 60, rate_mbps = 90;
 static int trickle = 6, inflight = 2, use_flow = 1, use_scale = 1, use_copy = 1, test_window = 0;
 static int screen_source;
 static uint32_t top_changes, top_reverts;   /* menu-bar row diagnostics, per report */
+static uint32_t dy_hist[9], new_captures;
+static uint64_t capture_seen;                /* newest captured frame consumed */    /* scroll step per frame (0..8 px), captured frames */
 static uint32_t dump_frame;             /* --dump-frame N --dump-path P (debug): write frame N as captured */
 static const char *dump_path = "/tmp/g4bridge-host-frame.ppm";
 
@@ -619,7 +621,18 @@ static void *frame_loop(void *arg) {
     next_send_t = now_us();
 
     for (cur_frame = 1; ; cur_frame++) {
-        /* 1. pacing: frame clock (input starts a frame early, >= 4 ms after the last), then flow control */
+        /* 1. pacing. Screen: one frame per captured frame (a separate clock resampled the
+           capture: some frames sent twice, some skipped = scroll judder); after 100 ms without
+           a new capture, send anyway so refresh and feedback keep going. Demo: frame clock.
+           Input starts a frame early (>= 4 ms after the last). Then flow control. */
+        if (screen_source) {
+            double give_up = now_us() + 100000;
+            while (!capture_has_new(capture_seen) && now_us() < give_up) {
+                poll_client();
+                if (input_new && now_us() - last_frame_start >= 4000) break;
+                usleep(250);
+            }
+        } else
         while (now_us() < next_frame) {
             poll_client();
             if (input_new && now_us() - last_frame_start >= 4000) break;
@@ -640,7 +653,7 @@ static void *frame_loop(void *arg) {
         next_frame = (next_frame + interval < t_frame - interval) ? t_frame : next_frame + interval;
 
         /* 2. the frame: captured from the virtual display, or rendered (wall-clock animation) */
-        if (screen_source) { static uint64_t seen; capture_copy_latest(cur, &seen); }
+        if (screen_source) new_captures += capture_copy_latest(cur, &capture_seen);
         else render_demo(demo, (uint32_t)((t_frame - start) * 60 / 1e6));
 
         if (dump_frame && cur_frame == dump_frame) {   /* debug only: the frame as captured/rendered */
@@ -685,6 +698,8 @@ static void *frame_loop(void *arg) {
             memset(strip_dirty, 0, sizeof strip_dirty);
             for (int i = 0; i < N_TILES; i++) if (tile_differs(cur, shown, i)) strip_dirty[i % TILES_X] = 1;
             nops = detect_scrolls(ops, MAX_COPY_OPS, strip_dirty, &st.rows);
+            int d = nops ? abs(ops[0].dy) : 0;
+            dy_hist[d > 8 ? 8 : d]++;
         }
 
         /* 4. what to send */
@@ -751,7 +766,10 @@ static void *frame_loop(void *arg) {
                    st.frames, st.dirty / f, st.s1 / f, st.s2 / f, st.refine / f, st.trickle / f,
                    st.ops / f, st.rows / f, st.enc / 1024.0 / f, stat_bytes / 1e6, st.wait_us / 1000.0,
                    have_feedback ? (int)(cur_frame - client_applied) : -1);
-            printf("      top row: %u tile changes/s, %u back to a recent state\n", top_changes, top_reverts);
+            printf("      top row: %u tile changes/s, %u back to a recent state | new captures %u | scroll step px "
+                   "0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n", top_changes, top_reverts, new_captures, dy_hist[0], dy_hist[1],
+                   dy_hist[2], dy_hist[3], dy_hist[4], dy_hist[5] + dy_hist[6] + dy_hist[7] + dy_hist[8]);
+            memset(dy_hist, 0, sizeof dy_hist); new_captures = 0;
             top_changes = top_reverts = 0;
             next_report = t + 1e6;
             memset(&st, 0, sizeof st); stat_bytes = 0;

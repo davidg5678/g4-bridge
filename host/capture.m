@@ -5,6 +5,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
 #include <pthread.h>
 #include <arpa/inet.h>
 #include "capture.h"
@@ -67,6 +68,7 @@ CGRect vdisplay_bounds(void) { return vdisplay ? CGDisplayBounds(vdisplay.displa
 @end
 @implementation TestView
 - (BOOL)isFlipped { return YES; }
+- (void)step:(CADisplayLink *)link { (void)link; self.tick++; [self setNeedsDisplay:YES]; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
 - (void)mouseDown:(NSEvent *)e {               /* injected clicks land here: show them */
@@ -157,9 +159,10 @@ static void test_window_try(uint32_t display_id, int attempts_left) {
     } else {
         [test_window orderFrontRegardless];
     }
-    [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
-        (void)t; v.tick++; [v setNeedsDisplay:YES];
-    }];
+    /* Animate in step with the virtual display's refresh, like real apps do. (An NSTimer
+       drifts against the display: ~1 frame in 8 stepped 0 or 2x, i.e. judder at the source.) */
+    CADisplayLink *link = [v displayLinkWithTarget:v selector:@selector(step:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     printf("test window open on the virtual display\n"); fflush(stdout);
 }
 
@@ -240,7 +243,7 @@ int capture_start(uint32_t display_id, int w, int h, int fps) {
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = (size_t)w; cfg.height = (size_t)h;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-    cfg.minimumFrameInterval = CMTimeMake(1, fps);
+    cfg.minimumFrameInterval = CMTimeMake(1, fps * 2);   /* exactly 1/fps drops frames that arrive a hair early */
     cfg.queueDepth = 3;
     cfg.showsCursor = NO;                               /* the iMac draws its own cursor */
     cfg.colorSpaceName = kCGColorSpaceSRGB;
@@ -264,6 +267,13 @@ int capture_start(uint32_t display_id, int w, int h, int fps) {
         return -1;
     }
     return 0;
+}
+
+int capture_has_new(uint64_t seen) {
+    pthread_mutex_lock(&frame_lock);
+    int n = latest && latest_count != seen;
+    pthread_mutex_unlock(&frame_lock);
+    return n;
 }
 
 int capture_copy_latest(uint16_t *dst, uint64_t *seen) {

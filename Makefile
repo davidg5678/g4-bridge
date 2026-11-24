@@ -12,7 +12,7 @@ HOST_CFLAGS := -std=gnu99 -O2 -Wall -Wno-unused-function -Ibench
 IMAC    := imac
 REMOTE  := bridge
 
-PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth
+PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth build/ppc/winlist
 HOST_BINS := build/host/netbench build/host/G4Bridge.app
 
 all: $(PPC_BINS) $(HOST_BINS)
@@ -39,6 +39,9 @@ build/ppc/netbench: bench/netbench.c bench/common.h | build/ppc
 build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -Iproto -o $@ $< build/ppc/lz4.o -framework OpenGL -framework ApplicationServices
 
+build/ppc/winlist: bench/winlist.c | build/ppc
+	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework ApplicationServices
+
 build/ppc/inputsynth: bench/inputsynth.c | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework ApplicationServices
 
@@ -59,7 +62,7 @@ build/host/G4Bridge.app: host/host.c host/capture.h proto/bridge_proto.h host/bu
 	cp host/bundle/Info.plist $@/Contents/
 	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o \
 	  -framework ApplicationServices -framework CoreText -framework AppKit -framework ScreenCaptureKit \
-	  -framework CoreMedia -framework CoreVideo -framework Foundation
+	  -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Foundation
 	cp bench/data/code.argb bench/data/photo.argb $@/Contents/Resources/
 	codesign --force --sign $(if $(SIGN_ID),$(SIGN_ID),-) --identifier local.g4bridge.host $@
 	@test -n "$(SIGN_ID)" || echo "warning: ad-hoc signed; run tools/make-signing-cert.sh for a stable identity"

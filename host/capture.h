@@ -32,6 +32,9 @@ int capture_start(uint32_t display_id, int w, int h, int fps);
    than *seen. Returns 1 if copied. */
 int capture_copy_latest(uint16_t *dst, uint64_t *seen);
 
+/* 1 if a frame newer than `seen` has been captured. */
+int capture_has_new(uint64_t seen);
+
 /* Runs the AppKit main loop forever (main thread); call after starting worker threads. */
 void app_run(void);
 
