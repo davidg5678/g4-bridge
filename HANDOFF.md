@@ -25,7 +25,7 @@ Turn an Early 2003 17" iMac G4 (1 GHz G4, GeForce4 MX, 1440×900 LCD, 1 GB RAM) 
 - `main` = through Milestone 4. Current branch: **`text-quality`** (it contains `milestone-5-capture`). Neither is merged into main yet; the user approves merges.
 - `.gitignore` excludes the toolchain build, the SDK and the dmg (Apple's, not redistributable), and `build/`.
 - Layout:
-  - `proto/bridge_proto.h`: wire protocol, v4.
+  - `proto/bridge_proto.h`: wire protocol, v5.
   - `client/client.c`: iMac, ppc.
   - `host/`: Mac app. `host.c`, `capture.m` (virtual display + ScreenCaptureKit), `aa.c` (text pipeline), `bundle/Info.plist`.
   - `bench/`: benchmarks, `inputsynth`, `winlist`.
@@ -71,35 +71,15 @@ Turn an Early 2003 17" iMac G4 (1 GHz G4, GeForce4 MX, 1440×900 LCD, 1 GB RAM) 
 - **Text:** the user judged **native** (1×) best on the real LCD. 2× gray/subpixel looked softer and are slow (~26–31 ms/frame pipeline). Sharpen made no visible difference (default 0). **Dither looks bad with motion** (keep off).
 - They want prior art researched before building infrastructure, and honest reporting. **Don't claim an artifact is fixed from snapshots;** ask them to look.
 
-## Open problem: scrolling jitter (current task)
-The test window (`HOST_ARGS="--test-window --config $PWD/tools/g4bridge.conf"`) scrolls a log panel 2 px per frame. The client prints per second:
-- `judder:` repeated refreshes, split into "no frame ready" vs "display overran", plus skipped frames;
-- `frame ends:` arrival gaps and decode lag;
-- `worst frame:` wall vs CPU time, with the split between copies, tiles and sync;
-- `thread CPU`, `vm`.
+## Scrolling jitter: largely fixed (2026-11-24), awaiting the user's visual check
+See the "Scrolling jitter" section of `PLAN.md`. In short: lazy buffer sync, real-time decoder and display by default, and a rolling PKT_VERIFY (protocol v5). The once-per-second full checksum was what made the display miss refreshes. With the test window, most seconds are 60 new frames, 0 repeats, 0 skips, with 0 verify mismatches.
 
-The host prints capture/send cadence and flow wait.
+Client flags for comparison: `--no-lazy-sync`, `--decoder-prio 0`, `--display-normal`, `--no-verify`. `--snapshot` itself causes a hitch in the second it runs.
 
-**Findings:**
-1. Mac-side source judder is fixed: one frame per capture, test window on a display link, capture interval 1/120. Every frame steps exactly 2 px.
-2. With normal priorities and the jitter buffer: ~3 repeats/s, ~1 skip/s.
-   - Seconds with 0 host flow wait are perfect: 60 new frames, 0 repeats.
-   - Bad seconds: the decoder is **off-CPU ~40 ms** on a frame (e.g. 50 ms wall vs 7 ms CPU; not page faults, not the display thread). Normal-priority decay probably lets other iMac processes win. The host's flow control then waits and skips captures.
-3. Real-time decoder (`--decoder-prio rt`, `--decoder-budget ms`, optional `--display-rt`): decoder stalls gone, but the display then **misses vblank ~4–5/s**. Likely **memory-bus contention**: a scrolling frame moves ~5 MB (copy op 1.6 MB, buffer sync 2.1 MB, GPU AGP fetch 1.1 MB), roughly at the G4's ~300 MB/s.
-4. `--bus-courtesy` (the decoder pauses while the GPU draws) is flawed: the fence after the draw also waits for the previous swap blit, so the decoder is held off most of each frame. Off by default.
-5. `--hz 59.93` made no measurable difference (virtual displays report 0 Hz, so it's unverified).
-6. The last runs may have been disturbed by the laptop sleeping (caffeinate now prevents that).
-
-Current defaults: decoder precedence 0, display normal priority, jitter buffer on, bus courtesy off.
-
-**Ideas for next steps:**
-- (a) **Cut memory traffic.**
-  - GPU-side scroll: replay copy ops with `glCopyPixels` in VRAM on the preserved back buffer instead of redrawing scrolled tiles from AGP (fall back to a full redraw when presenting more than one frame at once).
-  - Cheaper buffer sync: fewer copies, or replay ops instead of copying whole tiles.
-- (b) Raise the decoder above normal apps without starving the display, e.g. real-time decoder plus fence/flush timing that excludes the swap.
-- (c) Allow more frames in flight so a transient decoder stall doesn't block the host.
-
-Measure each change with the judder lines over about 20 s, then ask the user to look.
+Ideas still open if the user sees judder:
+- GPU-side scroll with `glCopyPixels` on the preserved back buffer (cuts the AGP fetch of scrolled tiles).
+- Allowing more frames in flight.
+- Checking real-app scrolling (e.g. Safari) rather than the test window.
 
 ## Other known limits
 - **Input latency:** ~35 ms input-to-screen in echo mode. In screen mode the metric excludes app redraw + capture.

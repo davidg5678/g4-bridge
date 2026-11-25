@@ -505,15 +505,16 @@ static void send_frame_end(uint32_t input_seq) {
 }
 
 /* ---------------- drift check (PKT_VERIFY) ---------------- */
-#define VHIST 8
+#define VHIST 32                                     /* frames in flight are far fewer */
 static struct { uint32_t frame; uint32_t crc[N_TILES]; uint8_t scale[N_TILES]; } vhist[VHIST];
-static uint32_t verify_frames, verify_bad_tiles;
+static uint32_t verify_frames, verify_bad_tiles, verify_compared;
+static char verify_list[200]; static size_t verify_ll;
 
-static void model_checksums(uint32_t frame) {       /* what the client should hold after frame */
+static void model_checksums(uint32_t frame) {       /* what the client should hold after frame (its slice) */
     static uint16_t t[TILE * TILE];
-    typeof(vhist[0]) *v = &vhist[(frame / VERIFY_EVERY) % VHIST];
+    typeof(vhist[0]) *v = &vhist[frame % VHIST];
     v->frame = frame;
-    for (int i = 0; i < N_TILES; i++) {
+    for (int i = (int)(frame % VERIFY_EVERY); i < N_TILES; i += VERIFY_EVERY) {
         int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, tw = tile_w(i), th = tile_h(i);
         memset(t, 0, sizeof t);
         for (int r = 0; r < th; r++) memcpy(t + r * TILE, shown + (y0 + r) * FB_W + x0, tw * 2);
@@ -524,24 +525,30 @@ static void model_checksums(uint32_t frame) {       /* what the client should ho
 
 static void check_verify(const uint8_t *in, ssize_t r) {
     PktHdr h; memcpy(&h, in, sizeof h);
-    if (r < (ssize_t)(sizeof h + N_TILES * 5)) return;
+    int n = ntohs(h.n_chunks);
+    if (n > VERIFY_MAX || r < (ssize_t)(sizeof h + n * sizeof(VerifyEntry))) return;
     uint32_t frame = ntohl(h.frame);
-    typeof(vhist[0]) *v = &vhist[(frame / VERIFY_EVERY) % VHIST];
+    typeof(vhist[0]) *v = &vhist[frame % VHIST];
     if (v->frame != frame) return;
-    int bad = 0, compared = 0; char list[200] = ""; size_t ll = 0;
-    for (int i = 0; i < N_TILES; i++) {
-        uint32_t c; memcpy(&c, in + sizeof h + i * 4, 4); c = ntohl(c);
-        uint8_t cs = in[sizeof h + N_TILES * 4 + i];
-        if (v->scale[i] || cs) continue;                  /* scaled tiles: model holds source pixels */
-        compared++;
-        if (c != v->crc[i]) {
-            bad++;
-            if (ll < sizeof list - 12) ll += snprintf(list + ll, sizeof list - ll, " %d,%d", i % TILES_X, i / TILES_X);
+    for (int k = 0; k < n; k++) {
+        VerifyEntry e; memcpy(&e, in + sizeof h + k * sizeof e, sizeof e);
+        int i = ntohs(e.idx);
+        if (i >= N_TILES || i % VERIFY_EVERY != (int)(frame % VERIFY_EVERY)) continue;
+        if (v->scale[i] || e.scale) continue;             /* scaled tiles: model holds source pixels */
+        verify_compared++;
+        if (ntohl(e.crc) != v->crc[i]) {
+            verify_bad_tiles++;
+            if (verify_ll < sizeof verify_list - 12)
+                verify_ll += snprintf(verify_list + verify_ll, sizeof verify_list - verify_ll, " %d,%d@%u",
+                                      i % TILES_X, i / TILES_X, frame);
         }
     }
-    verify_frames++; verify_bad_tiles += bad;
-    printf("verify frame %u: %d of %d full-res tiles differ from the model%s%s\n", frame, bad, compared,
-           bad ? ":" : "", list);
+    /* One line per full pass over the screen (VERIFY_EVERY frames). */
+    if (++verify_frames % VERIFY_EVERY == 0) {
+        printf("verify through frame %u: %u of %u full-res tile checks differ from the model%s%s\n", frame,
+               verify_bad_tiles, verify_compared, verify_bad_tiles ? ":" : "", verify_list);
+        verify_bad_tiles = verify_compared = 0; verify_ll = 0; verify_list[0] = 0;
+    }
 }
 
 /* ---------------- feedback ---------------- */
@@ -786,7 +793,7 @@ static void *frame_loop(void *arg) {
         {   static double ls; double tn = now_us();          /* send cadence */
             if (ls > 0) { double d = tn - ls; if (d < 8000) send_bunched++; else if (d > 25000) send_gapped++; }
             ls = tn; }
-        if (cur_frame % VERIFY_EVERY == 0) model_checksums(cur_frame);
+        model_checksums(cur_frame);
         st.frames++;
 
         double t = now_us();
@@ -851,6 +858,8 @@ int main(int argc, char **argv) {
     base_code = load_argb_as_565(data_dir, "code");
     base_photo = load_argb_as_565(data_dir, "photo");
     cur = calloc(FB_W * FB_H, 2); prev = calloc(FB_W * FB_H, 2); shown = calloc(FB_W * FB_H, 2);
+    for (int y = 0; y < FB_H; y++)                   /* the client's starting screen (big-endian 565) */
+        for (int x = 0; x < FB_W; x++) shown[y * FB_W + x] = htons(start_color((y / TILE) * TILES_X + x / TILE));
 
     sock = socket(AF_INET, SOCK_DGRAM, 0);
     int sndbuf = 1 << 20; setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);

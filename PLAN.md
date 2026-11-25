@@ -215,6 +215,22 @@ Then: "make text crisper on the G4 LCD; maybe UI scaling."
 - 2× greyscale and 2× subpixel look smoother and bolder but softer: strokes no longer land on the pixel grid. Subpixel adds colour fringes.
 - The 2× pipeline costs ~26 ms/frame in plain C (too slow for 60 fps; the iMac presented ~35 fps). Optimize it only if the user prefers a 2× mode; native costs ~3–8 ms.
 
+## Scrolling jitter (2026-11-24, branch `text-quality`)
+Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a refresh with no new frame).
+
+| Change | Repeats/s | Notes |
+|---|---|---|
+| Before (normal priorities, eager sync) | 3–23 | buffer sync ~250 ms/s of decoder time; decoder off-CPU up to ~100 ms |
+| Lazy buffer sync | 0–7 | sync ~22 ms/s (synced tiles 7.5k/s → 2.5k/s); stalls remain (off-CPU) |
+| + real-time decoder and display | steady ~2 (+~2 skips) | eager sync with the same priorities: bursts of 5–19/s |
+| + rolling PKT_VERIFY (protocol v5) | ~0 | most seconds 60 new frames, 0 repeats, 0 skips |
+
+- **Lazy sync:** tiles the last frame changed are left stale in the new back copy; a copy op reads them from the previous finished copy, and a full-res tile overwrites them. Anything still stale is copied at the frame end. `--no-lazy-sync` restores the eager copy.
+- **Real time is now the default** for the decoder and display threads (`--decoder-prio 0`, `--display-normal` revert). This works now because memory traffic is lower.
+- **The steady ~2/s was the drift check:** checksumming all 2.8 MB of tile memory every 60 frames. The verify now covers 1/60 of the tiles per frame (~6 tiles), still a full pass per second. 0 mismatches in all runs.
+- **Model fix:** the host's model assumed the client starts black, but the client starts with a checkerboard. A tile that was black on the Mac from the start was never sent until the trickle refresh. Both sides now share `start_color()`.
+- Remaining blemishes are test artifacts: the startup second, and the second with `--snapshot` (glReadPixels on the display thread). **Not yet confirmed by eye.**
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

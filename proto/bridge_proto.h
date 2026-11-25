@@ -45,7 +45,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      4         /* 4: input events (3: scaled tiles, copies, feedback) */
+#define BRIDGE_VERSION      5         /* 5: rolling PKT_VERIFY (4: input events; 3: scaled tiles, copies, feedback) */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -66,11 +66,23 @@
 
 enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6,
        PKT_VERIFY = 7 };
-/* PKT_VERIFY (client -> host, every VERIFY_EVERY frames): PktHdr (frame = the frame just
-   applied) + N_TILES big-endian FNV-1a checksums of each 64x64 tile slot + N_TILES scale
-   bytes. The host compares with its model of the client screen for that frame and reports
-   tiles that differ, which catches the two screens drifting apart. */
+/* PKT_VERIFY (client -> host, every frame): PktHdr (frame = the frame just applied,
+   n_chunks = count) + count VerifyEntry: the FNV-1a checksum of one 64x64 tile slot and its
+   scale, for the tiles with idx % VERIFY_EVERY == frame % VERIFY_EVERY. So every tile is
+   checked once per VERIFY_EVERY frames, ~6 tiles (48 KB read) per frame; checksumming all
+   345 at once (2.8 MB) made the iMac miss a refresh every time. The host compares with its
+   model of the client screen for that frame, which catches the two screens drifting apart. */
 #define VERIFY_EVERY 60
+/* What the client shows before any data: a dark checkerboard of tiles (padding beyond the
+   screen edge stays 0). The host's model starts the same, so a tile that is black on the
+   Mac from the start is still sent. */
+static inline uint16_t start_color(int tile) { return ((tile % TILES_X) ^ (tile / TILES_X)) & 1 ? 0x2104 : 0x1082; }
+#define VERIFY_MAX ((N_TILES + VERIFY_EVERY - 1) / VERIFY_EVERY)
+typedef struct __attribute__((packed)) {
+    uint16_t idx;
+    uint32_t crc;
+    uint8_t  scale;
+} VerifyEntry;
 static inline uint32_t tile_checksum(const uint8_t *p, int n) {
     uint32_t h = 2166136261u;
     for (int i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
