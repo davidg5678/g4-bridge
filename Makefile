@@ -13,7 +13,7 @@ IMAC    := imac
 REMOTE  := bridge
 
 PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth build/ppc/winlist build/ppc/jpegbench build/ppc/rectbench
-HOST_BINS := build/host/netbench build/host/G4Bridge.app
+HOST_BINS := build/host/netbench build/host/G4Bridge.app build/host/G4BridgeMenu.app
 
 all: $(PPC_BINS) $(HOST_BINS)
 
@@ -87,6 +87,13 @@ build/host/G4Bridge.app: host/host.c host/capture.h host/aa.h host/jpeg.h proto/
 	cp bench/data/code.argb bench/data/photo.argb $@/Contents/Resources/
 	codesign --force --sign $(if $(SIGN_ID),$(SIGN_ID),-) --identifier local.g4bridge.host $@
 	@test -n "$(SIGN_ID)" || echo "warning: ad-hoc signed; run tools/make-signing-cert.sh for a stable identity"
+
+# Menu-bar app: start/stop the bridge, status, video mode, dashboard (runs tools/run-screen.sh).
+build/host/G4BridgeMenu.app: host/menubar.m host/bundle/MenuInfo.plist | build/host
+	rm -rf $@ && mkdir -p $@/Contents/MacOS
+	cp host/bundle/MenuInfo.plist $@/Contents/Info.plist
+	$(HOST_CC) -fobjc-arc -O2 -Wall -DREPO_DIR='"$(CURDIR)"' -o $@/Contents/MacOS/G4BridgeMenu $< -framework Cocoa
+	codesign --force --sign $(if $(SIGN_ID),$(SIGN_ID),-) --identifier local.g4bridge.menu $@
 
 build/host/netbench: bench/netbench.c bench/common.h | build/host
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<

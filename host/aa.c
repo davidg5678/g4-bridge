@@ -7,7 +7,7 @@
 #include <arpa/inet.h>
 
 void aa_defaults(AAConfig *c) {
-    c->subpixel = 0.6f; c->bgr = 0; c->gamma = 1.4f; c->sharpen = 0.0f; c->dither = 0;
+    c->subpixel = 0.6f; c->bgr = 0; c->gamma = 1.4f; c->sharpen = 0.0f; c->dither = 0; c->display_gamma = 1.8f;
 }
 
 int aa_parse(AAConfig *c, const char *text) {
@@ -24,6 +24,7 @@ int aa_parse(AAConfig *c, const char *text) {
             if (!strcmp(key, "subpixel")) c->subpixel = (float)fmin(fmax(v, 0), 1);
             else if (!strcmp(key, "bgr")) c->bgr = v != 0;
             else if (!strcmp(key, "gamma")) c->gamma = (float)fmin(fmax(v, 0.5), 3.0);
+            else if (!strcmp(key, "display_gamma")) c->display_gamma = (float)fmin(fmax(v, 1.0), 3.0);
             else if (!strcmp(key, "sharpen")) c->sharpen = (float)fmin(fmax(v, 0), 2);
             else if (!strcmp(key, "dither")) c->dither = v != 0;
         }
@@ -34,8 +35,9 @@ int aa_parse(AAConfig *c, const char *text) {
 }
 
 void aa_describe(const AAConfig *c, char *buf, size_t n) {
-    snprintf(buf, n, "subpixel %.2f (%s), gamma %.2f, sharpen %.2f, dither %s",
-             c->subpixel, c->bgr ? "BGR" : "RGB", c->gamma, c->sharpen, c->dither ? "on" : "off");
+    snprintf(buf, n, "subpixel %.2f (%s), gamma %.2f, sharpen %.2f, dither %s, iMac display gamma %.2f%s",
+             c->subpixel, c->bgr ? "BGR" : "RGB", c->gamma, c->sharpen, c->dither ? "on" : "off", c->display_gamma,
+             c->display_gamma > 2.15f && c->display_gamma < 2.25f ? " (no conversion)" : "");
 }
 
 /* Area weights mapping output intervals onto source pixels. */
@@ -58,8 +60,20 @@ static void make_spans(Span *s, int n_out, int n_src) {
     }
 }
 
+/* sRGB value -> the value that gives the same light on a display of gamma g (set per frame). */
+static uint8_t dg_lut[256]; static float dg_lut_g = -1;
+static void set_display_gamma(float g) {
+    if (g == dg_lut_g) return;
+    for (int i = 0; i < 256; i++) {
+        double v = i / 255.0, lin = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+        int o = (int)lround(255.0 * pow(lin, 1.0 / g));
+        dg_lut[i] = (uint8_t)(g > 2.15f && g < 2.25f ? i : o < 0 ? 0 : o > 255 ? 255 : o);
+    }
+    dg_lut_g = g;
+}
 static inline uint16_t pack565(int r, int g, int b, int x, int y, int dither) {
     static const int bayer[4][4] = { {0,8,2,10}, {12,4,14,6}, {3,11,1,9}, {15,7,13,5} };
+    r = dg_lut[r]; g = dg_lut[g]; b = dg_lut[b];
     int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
     int r5, g6, b5;
     if (dither) {                                   /* thresholds spread over one 565 step */
@@ -80,6 +94,7 @@ static inline uint16_t pack565(int r, int g, int b, int x, int y, int dither) {
 
 void aa_process(const uint8_t *src, int sw, int sh, size_t stride, uint16_t *dst, int W, int H, const AAConfig *c) {
     static uint8_t *rgb; static int rgb_n;
+    set_display_gamma(c->display_gamma);
     if (rgb_n != W * H) { free(rgb); rgb = malloc((size_t)W * H * 3); rgb_n = W * H; }
     if (sw == W && sh == H) {                       /* native: no resampling */
         if (c->sharpen <= 0) {

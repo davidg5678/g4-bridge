@@ -14,11 +14,14 @@ typedef struct {
                            2.2 = in linear light (thinner, "physically correct") */
     float sharpen;      /* unsharp amount after resampling, 0 = off */
     int   dither;       /* ordered dither before 565 quantization (helps gradients, adds texture to text) */
+    float display_gamma;/* the iMac's display gamma: frames are re-encoded from sRGB for it. Leopard's
+                           default (and this iMac's profile, measured) is 1.8; sRGB content shown
+                           on it unconverted looks washed out, text thin. 2.2 = no change. */
 } AAConfig;
 
 void aa_defaults(AAConfig *c);
 
-/* Parses "key = value" lines (subpixel, bgr, gamma, sharpen, dither); unknown keys ignored.
+/* Parses "key = value" lines (subpixel, bgr, gamma, sharpen, dither, display_gamma); unknown keys ignored.
    Returns 1 if anything changed. */
 int aa_parse(AAConfig *c, const char *text);
 

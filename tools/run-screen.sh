@@ -11,7 +11,8 @@ case "$SECS" in ''|*[!0-9]*) echo "seconds must be a whole number (0 = until you
 mkdir -p build/logs; rm -f build/logs/host.log build/logs/client.log
 caffeinate -i -d & CAF=$!                 # keep the Mac awake for this run only (sleep killed earlier runs)
 HOSTPAT="G4Bridge.app/Contents/MacOS/G4Bridge"
-cleanup() { kill $CAF 2>/dev/null || true; pkill -f "$HOSTPAT" 2>/dev/null || true; }
+CLIENT=""
+cleanup() { kill $CAF 2>/dev/null || true; pkill -f "$HOSTPAT" 2>/dev/null || true; [ -n "$CLIENT" ] && kill $CLIENT 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 if [ "$SECS" -gt 0 ]; then
   CSECS="--seconds $((SECS + 6)) --snapshot $((SECS - 2)) /tmp/g4snap.ppm"
