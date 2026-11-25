@@ -244,6 +244,12 @@ static void draw_input_overlay(void) {
 }
 
 /* f = animation step (advances 60 per second of wall-clock time). */
+/* Real video never repeats pixels exactly when it pans; a pure pan would be (correctly) sent
+   as a moved window. A changing 1-bit grain makes the demo video behave like real video. */
+static void video_grain(int x0, int y0, int w, int h, uint32_t f) {
+    for (int y = y0; y < y0 + h && y < FB_H; y++)
+        for (int x = x0; x < x0 + w; x++) if (((x * 7 + y * 13 + f * 5) % 11) == 0) cur[y * FB_W + x] ^= htons(0x0020);
+}
 static void render_demo(const char *demo, uint32_t f) {
     size_t n = (size_t)FB_W * FB_H;
     if (!strcmp(demo, "video")) {                     /* full-screen pan, wraps horizontally */
@@ -252,6 +258,7 @@ static void render_demo(const char *demo, uint32_t f) {
             memcpy(cur + y * FB_W, base_photo + y * FB_W + off, (FB_W - off) * 2);
             memcpy(cur + y * FB_W + FB_W - off, base_photo + y * FB_W, off * 2);
         }
+        video_grain(0, 0, FB_W, FB_H, f);
         draw_counter(f);
         return;
     }
@@ -272,6 +279,7 @@ static void render_demo(const char *demo, uint32_t f) {
         fill_rect(wx, wy - 22, ww, 22, rgb565be(200, 200, 205));       /* title bar */
         for (int y = 0; y < wh && wy + y < FB_H; y++)
             memcpy(cur + (wy + y) * FB_W + wx, base_photo + (y + 200) * FB_W + off, ww * 2);
+        if (video) video_grain(wx, wy, ww, wh, f);
         draw_counter(f);
         return;
     }
@@ -364,7 +372,7 @@ static void mark_scrolling(int c, int y, int h) {
 static void apply_copy_to_model(const CopyOp *o) {
     int step = o->dy > 0 ? -1 : 1, r = o->dy > 0 ? o->y + o->h - 1 : o->y;
     for (int k = 0; k < o->h; k++, r += step)
-        memmove(shown + r * FB_W + o->x, shown + (r - o->dy) * FB_W + o->x, o->w * 2);
+        memmove(shown + r * FB_W + o->x, shown + (r - o->dy) * FB_W + o->x - o->dx, o->w * 2);
 }
 
 /* Find vertical shifts strip by strip; returns ops (already applied to the model).
@@ -440,7 +448,7 @@ static int detect_scrolls(CopyOp *ops, int max_ops, const uint8_t *strip_dirty, 
                 mark_scrolling(c, y, h);
                 mark_scrolling(c, y - best, h);
                 if (strip_tiles_full_res(c, y, h) && strip_tiles_full_res(c, y - best, h)) {
-                    CopyOp o = { (uint16_t)x0, (uint16_t)y, (uint16_t)w, (uint16_t)h, (int16_t)best };
+                    CopyOp o = { (uint16_t)x0, (uint16_t)y, (uint16_t)w, (uint16_t)h, (int16_t)best, 0 };
                     ops[nops++] = o;
                     *rows_copied += h;
                 }
@@ -522,7 +530,8 @@ static void send_copies(const CopyOp *ops, int n) {
     PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_COPY, htonl(cur_frame), htons(dgram_seq++), htons((uint16_t)n) };
     memcpy(buf, &h, sizeof h);
     for (int i = 0; i < n; i++) {
-        CopyOp o = { htons(ops[i].x), htons(ops[i].y), htons(ops[i].w), htons(ops[i].h), (int16_t)htons((uint16_t)ops[i].dy) };
+        CopyOp o = { htons(ops[i].x), htons(ops[i].y), htons(ops[i].w), htons(ops[i].h), (int16_t)htons((uint16_t)ops[i].dy),
+                     (int16_t)htons((uint16_t)ops[i].dx) };
         memcpy(buf + sizeof h + i * sizeof o, &o, sizeof o);
     }
     size_t len = sizeof h + n * sizeof(CopyOp);
@@ -533,7 +542,7 @@ static void send_copies(const CopyOp *ops, int n) {
 /* ---------------- video rectangle (PKT_VIDEO) ---------------- */
 #define VSCALE 7                        /* model scale of tiles the video covers (host only) */
 static int use_video = 1, video_fps = 60, video_pixels = 0, video_debug = 0;   /* --video-pixels: picture budget override */
-static double video_quality = 0.5;      /* ImageIO scale: 0.5 is about JPEG quality 78 */
+static double video_quality = 0.6;      /* ImageIO scale: 0.6 is about JPEG quality 86 (decode time barely depends on it) */
 static struct { int active, x0, y0, x1, y1;          /* detected region, in tiles (inclusive) */
                 int px, py, pw, ph; } vr;              /* pixel-exact rectangle inside it */
 static int vacc_x0, vacc_y0, vacc_x1, vacc_y1, vacc_frames;   /* changed-pixel bounds, accumulating */
@@ -653,7 +662,8 @@ static void video_detect(void) {
     if (same_box && fb_valid && have_ref &&
         (abs(fb_x0 - rx0) > 3 || abs(fb_x1 - rx1) > 3 || abs(fb_y0 - ry0) > 3 || abs(fb_y1 - ry1) > 3))
         same_box = 0;                                /* the changed area moved: not video */
-    if (same_box) { if (fb_valid) cand_frames++; }   /* a frame where nothing changed doesn't count */
+    if (same_box && !cand_frames) { cand_frames = 1; have_ref = 0; }   /* (re)start: bounds get measured from now */
+    else if (same_box) { if (fb_valid) cand_frames++; }   /* a frame where nothing changed doesn't count */
     else if (valid) { cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1; cand_frames = 1; have_ref = 0; }
     else { cand_frames = 0; have_ref = 0; }
     if (cand_frames && !have_ref && fb_valid) {      /* bounds measured in the box being watched */
@@ -896,6 +906,118 @@ static uint32_t cap_bunched, cap_gapped, send_bunched, send_gapped;   /* <8 ms /
 static uint32_t dump_frame;             /* --dump-frame N --dump-path P (debug): write frame N as captured */
 static const char *dump_path = "/tmp/g4bridge-host-frame.ppm";
 
+/* ---------------- moved windows (2D copies) ----------------
+   A dragged window is the old screen shifted by (dx, dy). For each changed tile, try a few
+   candidate vectors and accept one only when the tile's new pixels exactly equal the model
+   shifted by it; matched tiles become copy ops (sharp, a few bytes), like VNC's CopyRect.
+   Candidates: how the pointer moved over the last 1-3 frames (a drag moves the window with
+   it), last frame's winning vector, and a search: a few textured changed tiles looked up in
+   the model within +-96 px (moves without the pointer, and the demo). Exact matches make
+   every copy correct; ops are applied to the model in order and the caller re-checks every
+   tile afterwards, so anything an op ordering spoiled is just sent as a tile. */
+static int move_px_x[4], move_px_y[4], move_px_n;        /* pointer, newest first (display pixels) */
+static int move_prev_dx, move_prev_dy, move_have_prev;
+static uint32_t mst_tiles, mst_ops, mst_frames;          /* per report */
+static int moves_on = 1;
+static double vd_ox, vd_oy;                              /* virtual display origin (global points) */
+
+static void move_sample_pointer(void) {
+    if (!screen_source) return;
+    CGEventRef e = CGEventCreate(NULL); if (!e) return;
+    CGPoint p = CGEventGetLocation(e); CFRelease(e);
+    memmove(move_px_x + 1, move_px_x, 3 * sizeof move_px_x[0]); memmove(move_px_y + 1, move_px_y, 3 * sizeof move_px_y[0]);
+    move_px_x[0] = (int)lround(p.x - vd_ox); move_px_y[0] = (int)lround(p.y - vd_oy);
+    if (move_px_n < 4) move_px_n++;
+}
+static int tile_matches_shifted(int i, int dx, int dy) {
+    int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, tw = tile_w(i), th = tile_h(i);
+    int sx = x0 - dx, sy = y0 - dy;
+    if (sx < 0 || sy < 0 || sx + tw > FB_W || sy + th > FB_H) return 0;
+    for (int ty = sy / TILE; ty <= (sy + th - 1) / TILE; ty++)       /* source must be sharp on the client */
+        for (int tx = sx / TILE; tx <= (sx + tw - 1) / TILE; tx++) if (tile_scale_m[ty * TILES_X + tx]) return 0;
+    for (int r = 0; r < th; r++)
+        if (memcmp(cur + (y0 + r) * FB_W + x0, shown + (sy + r) * FB_W + sx, tw * 2)) return 0;
+    return 1;
+}
+static int probe_tile(int i, int R, int *vx, int *vy) {   /* where in the model did this tile's content come from? */
+    int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE;
+    if (tile_w(i) < TILE || tile_h(i) < TILE) return 0;
+    const uint16_t *k = cur + (y0 + 32) * FB_W + x0;
+    int changes = 0; for (int x = 1; x < TILE; x++) changes += k[x] != k[x - 1];
+    if (changes < 6) return 0;                                         /* too flat to place */
+    for (int dy = -R; dy <= R; dy++) {
+        int sy = y0 - dy; if (sy < 0 || sy + TILE > FB_H) continue;
+        const uint16_t *srow = shown + (sy + 32) * FB_W;
+        for (int dx = -R; dx <= R; dx++) {
+            int sx = x0 - dx; if (sx < 0 || sx + TILE > FB_W || (!dx && !dy)) continue;
+            const uint16_t *sp = srow + sx;
+            if (sp[0] != k[0] || sp[63] != k[63] || sp[31] != k[31] || memcmp(sp, k, TILE * 2)) continue;
+            if (tile_matches_shifted(i, dx, dy)) { *vx = dx; *vy = dy; return 1; }
+        }
+    }
+    return 0;
+}
+static int detect_moves(CopyOp *ops, int max_ops) {
+    static uint8_t dirty[N_TILES]; static int8_t vec_of[N_TILES];
+    int nd = 0, list[N_TILES];
+    for (int i = 0; i < N_TILES; i++) {
+        dirty[i] = !video_overlap(i) && !tile_scale_m[i] && tile_differs(cur, shown, i); vec_of[i] = -1;
+        if (dirty[i]) list[nd++] = i;
+    }
+    if (nd < 2 || max_ops <= 0) return 0;
+    int cand[12][2], nc = 0;
+#define ADD_CAND(X, Y) do { int _x = (X), _y = (Y), _k; if (!_x && !_y) break; \
+        for (_k = 0; _k < nc && (cand[_k][0] != _x || cand[_k][1] != _y); _k++); if (_k == nc && nc < 12) { cand[nc][0] = _x; cand[nc][1] = _y; nc++; } } while (0)
+    if (move_have_prev) ADD_CAND(move_prev_dx, move_prev_dy);
+    for (int a = 0; a + 1 < move_px_n; a++)
+        for (int b = a + 1; b < move_px_n; b++) ADD_CAND(move_px_x[a] - move_px_x[b], move_px_y[a] - move_px_y[b]);
+    for (int k = 0, probes = 0; k < nd && probes < 3; k += nd / 3 + 1) {   /* a few spread-out probes */
+        int vx, vy;
+        for (int j = k; j < nd && j < k + 8; j++) if (probe_tile(list[j], 96, &vx, &vy)) { ADD_CAND(vx, vy); probes++; break; }
+    }
+#undef ADD_CAND
+    if (!nc) return 0;
+    int votes[12] = { 0 };
+    for (int k = 0; k < nd; k++) {
+        int i = list[k];
+        for (int c = 0; c < nc; c++) if (tile_matches_shifted(i, cand[c][0], cand[c][1])) { vec_of[i] = (int8_t)c; votes[c]++; break; }
+    }
+    int best = -1; for (int c = 0; c < nc; c++) if (votes[c] && (best < 0 || votes[c] > votes[best])) best = c;
+    move_have_prev = best >= 0 && votes[best] >= 2;
+    if (move_have_prev) { move_prev_dx = cand[best][0]; move_prev_dy = cand[best][1]; }
+    /* ops: per candidate, runs of matched tiles along each tile row, merged downwards when
+       the same run continues; ordered so sources are read before being overwritten */
+    int n = 0;
+    for (int c = 0; c < nc && n < max_ops; c++) {
+        if (votes[c] < 2) continue;                                    /* lone matches: just send the tile */
+        int dx = cand[c][0], dy = cand[c][1], first = n;
+        for (int ty = 0; ty < TILES_Y && n < max_ops; ty++)
+            for (int tx = 0; tx < TILES_X && n < max_ops; ) {
+                if (vec_of[ty * TILES_X + tx] != c) { tx++; continue; }
+                int t1 = tx; while (t1 + 1 < TILES_X && vec_of[ty * TILES_X + t1 + 1] == c) t1++;
+                int x = tx * TILE, w = ((t1 + 1) * TILE < FB_W ? (t1 + 1) * TILE : FB_W) - x;
+                int y = ty * TILE, h = tile_h(ty * TILES_X);
+                if (n > first && ops[n - 1].x == x && ops[n - 1].w == w && ops[n - 1].y + ops[n - 1].h == y) ops[n - 1].h += h;
+                else { CopyOp o = { (uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h, (int16_t)dy, (int16_t)dx }; ops[n++] = o; }
+                tx = t1 + 1;
+            }
+        /* order: moving down -> bottom op first; up -> top first; sideways -> leading edge first */
+        for (int a = first; a < n; a++) for (int b = a + 1; b < n; b++) {
+            int swap = dy > 0 ? ops[b].y > ops[a].y : dy < 0 ? ops[b].y < ops[a].y : dx > 0 ? ops[b].x > ops[a].x : ops[b].x < ops[a].x;
+            if (swap) { CopyOp t = ops[a]; ops[a] = ops[b]; ops[b] = t; }
+        }
+        mst_tiles += votes[c];
+    }
+    for (int k = 0; k < n; k++) {
+        apply_copy_to_model(&ops[k]);
+        for (int ty = ops[k].y / TILE; ty <= (ops[k].y + ops[k].h - 1) / TILE; ty++)   /* never "motion", never video */
+            for (int tx = ops[k].x / TILE; tx <= (ops[k].x + ops[k].w - 1) / TILE; tx++) {
+                scrolling[ty * TILES_X + tx] = 8; scrolled_recently[ty * TILES_X + tx] = 60; tile_scale_m[ty * TILES_X + tx] = 0; }
+    }
+    mst_ops += n; if (n) mst_frames++;
+    return n;
+}
+
 static void *frame_loop(void *arg) {
     (void)arg;
     static uint8_t enc[TILE_MAX_BYTES + TILE_MAX_BYTES / 255 + 64];
@@ -1010,6 +1132,7 @@ static void *frame_loop(void *arg) {
             nops = detect_scrolls(ops, MAX_COPY_OPS, strip_dirty, &st.rows);
             int d = nops ? abs(ops[0].dy) : 0;
             dy_hist[d > 8 ? 8 : d]++;
+            if (moves_on) { move_sample_pointer(); nops += detect_moves(ops + nops, MAX_COPY_OPS - nops); }
         }
 
         /* 4. what to send */
@@ -1113,6 +1236,9 @@ static void *frame_loop(void *arg) {
                    st.ops / f, st.rows / f, st.enc / 1024.0 / f, stat_bytes / 1e6, st.wait_us / 1000.0,
                    have_feedback ? (int)(cur_frame - client_applied) : -1, cadence,
                    cadence > 1 && motion_age >= 30 ? " (idle: not pacing)" : "");
+            if (mst_ops) printf("      moved windows: %u tiles copied in %u ops over %u frames (last vector %d,%d)\n",
+                                mst_tiles, mst_ops, mst_frames, move_prev_dx, move_prev_dy);
+            mst_tiles = mst_ops = mst_frames = 0;
             if (vst_frames) printf("      video: %u frames/s, %ux%u sent as %ux%u JPEG, %.1f KB/frame\n",
                                    vst_frames, vst_w, vst_h, vst_jw, vst_jh, vst_bytes / 1024.0 / vst_frames);
             vst_frames = vst_bytes = 0;
@@ -1148,6 +1274,7 @@ int main(int argc, char **argv) {
             i++; continue; }
         if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
         if (!strcmp(a, "--no-video")) { use_video = 0; continue; }
+        if (!strcmp(a, "--no-moves")) { moves_on = 0; continue; }
         if (!strcmp(a, "--video-debug")) { video_debug = 1; continue; }
         if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 30 : 60; i++; continue; }
         if (!strcmp(a, "--video-quality") && v) { video_quality = atof(v); i++; continue; }
@@ -1239,6 +1366,7 @@ int main(int argc, char **argv) {
         }
         CGRect b = vdisplay_bounds();
         inject_ox = b.origin.x; inject_oy = b.origin.y;
+        vd_ox = b.origin.x; vd_oy = b.origin.y;
         CGDisplayModeRef dm = CGDisplayCopyDisplayMode(vid);
         printf("virtual display %u: %.0fx%.0f at %.0f,%.0f in the desktop arrangement, %.3f Hz\n",
                vid, b.size.width, b.size.height, b.origin.x, b.origin.y, dm ? CGDisplayModeGetRefreshRate(dm) : 0.0);

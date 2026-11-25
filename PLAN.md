@@ -246,7 +246,7 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **Not yet tested:** real video playback on the bridge display, and the cursor on the real screen.
 
 ### Follow-ups (2026-11-24, late)
-- **Row artifacts (user report: short horizontal rows that appear and later vanish).** The drift check stayed at 0 mismatches through ~500 real-use passes, so tile memory was right; the GPU was reading stale data. Likely cause: the GPU reads tile memory over AGP straight from RAM, while the decoder's writes can sit in the G4's write-back caches (32-byte lines = 16 pixels of a row). Fix: `dcbst` every slot written for a frame before queueing it, and video pictures after decoding. Costs ~1 ms decoder time per scrolling frame; `--no-cache-flush` turns it off. **Awaiting the user's visual check.**
+- **Row artifacts (user report: short horizontal rows that appear and later vanish).** The drift check stayed at 0 mismatches through ~500 real-use passes, so tile memory was right; the GPU was reading stale data. Likely cause: the GPU reads tile memory over AGP straight from RAM, while the decoder's writes can sit in the G4's write-back caches (32-byte lines = 16 pixels of a row). Fix: `dcbst` every slot written for a frame before queueing it, and video pictures after decoding. Costs ~1 ms decoder time per scrolling frame; `--no-cache-flush` turns it off. **Confirmed by the user: the rows are gone.**
 - **Faster switch to video:** tiles changed in each of the last 5 frames, no scroll in the last second, box stable 3 frames (~0.13 s, was ~0.23 s).
   - A 3-frame version took the test window (scrolling log + animations) for video. Inside a video region scroll copies stop, so it stayed video and fell to 30 fps. Hence the scroll memory.
 - **Pixel-exact video rectangle:** trimmed to the pixels that change (accumulated over 15 frames). Tiles partly covered are sent sharp when their outside part changes, and the client redraws the picture over them. FrameEnd carries the active rectangle, so a late picture never covers fresh tiles.
@@ -261,6 +261,18 @@ User: dragging windows got bad after the faster switch, though video was good. T
 - **Demo sources for testing:** `--demo drag` (fast, then 1 px/frame drag, then still) is never taken for video. `--demo dragvideo` (a video window held still, then dragged) enters video when still, leaves within 2 frames of a drag, and re-enters when still.
 - `--video-debug` prints the detector's state every 20 frames.
 - **Host retries on EHOSTUNREACH for 15 s.** The first launch after each rebuild was briefly refused Local Network access by macOS.
+
+### Moved windows, cheap wins, dashboard (2026-11-25)
+- **Moved windows (protocol v7: CopyOp gains dx):** the host tries candidate vectors on every changed tile and copies tiles whose new pixels exactly equal the model shifted by one, like VNC's CopyRect.
+  - Candidates: pointer deltas over 1–3 frames, last frame's vector, and a ±96 px search for 3 textured tiles.
+  - The client gathers and scatters rows across tiles for dx ≠ 0.
+  - `--demo drag`: ~4,400 tiles/s copied at a steady 60 fps (before: ¼-scale tiles, iMac CPU ~95%). `--no-moves` turns it off.
+- **Demo video gained a 1-bit changing grain.** A pure pan is (correctly) a moved window, while real video never matches exactly.
+- **Video JPEG quality:** ImageIO 0.6 (~q86).
+- **libjpeg memory backend in the client caches freed blocks.** Plain malloc faulted in fresh pages for every picture.
+- **Fixed:** a video candidate could never restart on a box remembered from before.
+- **Live dashboard:** `python3 tools/dashboard.py`, then http://127.0.0.1:8765. It reads the live logs; local only.
+- **A user run ended with "no route to host" mid-session**, a link drop rather than a rebuild. Both sides exited by themselves as designed.
 
 ## Repo layout
 ```

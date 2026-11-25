@@ -45,7 +45,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      6         /* 6: PKT_VIDEO; 5: rolling PKT_VERIFY; 4: input; 3: scaled tiles, copies, feedback */
+#define BRIDGE_VERSION      7         /* 7: 2D copies (dx); 6: PKT_VIDEO; 5: rolling verify; 4: input; 3: scaled tiles, copies */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -120,9 +120,12 @@ typedef struct {
 } ChunkHdr;              /* 10 bytes */
 
 typedef struct {
-    uint16_t x, y, w, h; /* destination rectangle */
-    int16_t  dy;         /* source = destination shifted up by dy rows (y - dy) */
-} CopyOp;                /* 10 bytes */
+    uint16_t x, y, w, h; /* destination rectangle (x is a multiple of TILE) */
+    int16_t  dy;         /* source = destination shifted up by dy rows (y - dy) ... */
+    int16_t  dx;         /* ... and left by dx columns (x - dx): scrolls have dx = 0, moved windows any */
+} CopyOp;                /* 12 bytes. Applied in order; rows are processed so that a source row is
+                            read before the op overwrites it (bottom-up when dy > 0). With dx = 0,
+                            whole 64-px tile rows are moved (padding included); otherwise exactly w. */
 #define MAX_COPY_OPS 64
 
 typedef struct {

@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>iMac G4 bridge — live</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f4f4f2; --surface-1: #fcfcfb; --border: #e3e2de;
+  --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #7c7b76;
+  --grid: #ecebe7; --axis: #c9c8c2;
+  --series-1: #2a78d6; --series-2: #eb6834;
+  --good: #1f8a3a; --warn: #b26b00; --crit: #c62828;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #121211; --surface-1: #1a1a19; --border: #2c2c2a;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8e8d86;
+    --grid: #262624; --axis: #3d3d3a;
+    --series-1: #3987e5; --series-2: #d95926;
+    --good: #4cb86a; --warn: #e0a030; --crit: #ef6a6a;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #121211; --surface-1: #1a1a19; --border: #2c2c2a;
+  --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8e8d86;
+  --grid: #262624; --axis: #3d3d3a;
+  --series-1: #3987e5; --series-2: #d95926;
+  --good: #4cb86a; --warn: #e0a030; --crit: #ef6a6a;
+}
+html, body { margin: 0; }
+.viz-root { background: var(--surface-0); color: var(--text-primary); min-height: 100vh;
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; padding: 20px 24px 32px; box-sizing: border-box; }
+header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0; }
+.conn { font-size: 13px; color: var(--text-secondary); }
+.conn .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.tile .label { font-size: 12px; color: var(--text-secondary); }
+.tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .value small { font-size: 13px; font-weight: 500; color: var(--text-secondary); margin-left: 3px; }
+.tile .sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.status { display: inline-flex; align-items: center; gap: 6px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px 8px; position: relative; }
+.card h2 { font-size: 13px; font-weight: 600; margin: 0; }
+.card .desc { font-size: 12px; color: var(--text-muted); margin: 1px 0 6px; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin-bottom: 2px; min-height: 16px; }
+.legend i { display: inline-block; width: 12px; height: 2px; border-radius: 1px; margin-right: 5px; vertical-align: 3px; }
+svg { display: block; width: 100%; height: 150px; overflow: visible; }
+svg text { font-size: 11px; fill: var(--text-muted); font-variant-numeric: tabular-nums; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12); display: none; white-space: nowrap; z-index: 2; }
+.tip b { font-weight: 600; } .tip .k { color: var(--text-secondary); }
+.tip i { display: inline-block; width: 10px; height: 2px; margin-right: 5px; vertical-align: 3px; }
+footer { margin-top: 14px; font-size: 12px; color: var(--text-muted); }
+details { margin-top: 12px; } summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
+table { border-collapse: collapse; font-size: 12px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+th, td { padding: 3px 10px 3px 0; text-align: right; } th { color: var(--text-secondary); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <header>
+    <h1>iMac G4 bridge — live</h1>
+    <span class="conn" id="conn"><span class="dot"></span>waiting for logs…</span>
+  </header>
+  <div class="tiles" id="tiles"></div>
+  <div class="grid" id="charts"></div>
+  <details><summary>Last 30 seconds as a table</summary><div id="table"></div></details>
+  <footer>Reads build/logs/client.log and host.log once a second; the last 3 minutes are shown. Start a bridge run with tools/run-screen.sh.</footer>
+</div>
+<script>
+const WINDOW = 180;
+const C = [];   // per-second records from the iMac client log
+const H = [];   // per-second records from the host log
+let stopped = false, cOff = 0, hOff = 0, cBuf = "", hBuf = "", cRec = {}, hRec = null, lastData = 0, verify = null, videoActive = false, cadenceTxt = "";
+
+const num = (re, s, i = 1) => { const m = s.match(re); return m ? parseFloat(m[i]) : undefined; };
+
+function parseClient(line) {
+  if (line.startsWith("judder:")) {
+    cRec.newf = num(/(\d+) new frames/, line); cRec.repeats = num(/(\d+) repeated refreshes/, line);
+    cRec.skips = num(/(\d+) skipped frames/, line);
+  } else if (line.startsWith("video: decoded")) {
+    cRec.vdec = num(/decoded (\d+)\/s/, line); cRec.vshown = num(/shown (\d+)\/s/, line); cRec.vms = num(/\(([\d.]+) ms each\)/, line);
+  } else if (line.startsWith("thread CPU")) {
+    cRec.disp = num(/display (\d+)/, line); cRec.dec = num(/decoder (\d+)/, line);
+  } else if (line.startsWith("present")) {
+    cRec.fps = num(/present\s+(\d+) fps/, line); cRec.cpu = num(/cpu\s+(\d+)%/, line);
+    cRec.mbs = num(/([\d.]+) MB\/s/, line); cRec.scaled = num(/(\d+) tiles scaled/, line);
+    for (const k of ["vdec", "vshown", "newf", "repeats", "skips"]) cRec[k] = cRec[k] || 0;   /* no line that second = none */
+    C.push(cRec); cRec = {}; lastData = Date.now(); stopped = false;
+  } else if (line.startsWith("exit:") || line.includes("stopped sending")) {
+    cRec = {}; stopped = true;
+  }
+}
+function parseHost(line) {
+  if (line.startsWith("host:")) {
+    if (hRec) H.push(hRec);
+    hRec = { fps: num(/host:\s+(\d+) fps/, line), tiles: num(/\|\s+([\d.]+) tiles\/frame/, line),
+             kb: num(/([\d.]+) KB\/frame/, line), cadence: num(/cadence (\d)/, line), idle: line.includes("not pacing"), moved: 0, video: 0 };
+  } else if (line.includes("moved windows:") && hRec) {
+    hRec.moved = num(/(\d+) tiles copied/, line);
+  } else if (line.includes("      video:") && hRec) {
+    hRec.video = num(/video: (\d+) frames\/s/, line); hRec.vsize = (line.match(/sent as (\d+x\d+)/) || [])[1];
+  } else if (line.startsWith("video: region")) { videoActive = true;
+  } else if (line.startsWith("video: stopped")) { videoActive = false;
+  } else if (line.startsWith("verify through")) {
+    verify = { bad: num(/: (\d+) of/, line), of: num(/of (\d+) full-res/, line), frame: num(/frame (\d+)/, line) };
+  } else if (line.startsWith("cadence:")) { const m = line.match(/-> (?:trying )?(\d+) fps/); cadenceTxt = m ? `last change: to ${m[1]} fps` : "";
+  } else if (line.startsWith("G4Bridge host:")) { H.length = 0; hRec = null; videoActive = false; verify = null; }
+}
+
+async function pull(which) {
+  const off = which === "client" ? cOff : hOff;
+  const r = await fetch(`/log/${which}?offset=${off}`, { cache: "no-store" });
+  const t = await r.text(); const nl = t.indexOf("\n");
+  const next = parseInt(t.slice(0, nl)), data = t.slice(nl + 1);
+  if (next < off) { if (which === "client") { C.length = 0; cBuf = ""; } else { H.length = 0; hBuf = ""; } }
+  let buf = (which === "client" ? cBuf : hBuf) + data;
+  const lines = buf.split("\n"); buf = lines.pop();
+  for (const l of lines) which === "client" ? parseClient(l) : parseHost(l);
+  if (which === "client") { cOff = next; cBuf = buf; } else { hOff = next; hBuf = buf; }
+}
+
+/* ---------- small-multiple line charts ---------- */
+const charts = [
+  { id: "frames", title: "Frames on the iMac", desc: "New frames shown each second, and refreshes that repeated the previous frame",
+    unit: "/s", src: () => C, series: [{ k: "newf", name: "new frames", c: "--series-1" }, { k: "repeats", name: "repeated", c: "--series-2" }], max: 60 },
+  { id: "cpu", title: "iMac CPU", desc: "Whole machine, percent", unit: "%", src: () => C, series: [{ k: "cpu", name: "CPU", c: "--series-1" }], max: 100 },
+  { id: "net", title: "Network", desc: "Received by the iMac, MB per second (the link carries ~11)", unit: " MB/s", src: () => C,
+    series: [{ k: "mbs", name: "MB/s", c: "--series-1" }], dec: 2 },
+  { id: "threads", title: "iMac thread time", desc: "CPU milliseconds per second: tile decoder and display", unit: " ms", src: () => C,
+    series: [{ k: "dec", name: "decoder", c: "--series-1" }, { k: "disp", name: "display", c: "--series-2" }] },
+  { id: "video", title: "Video pictures", desc: "JPEG video-rectangle pictures decoded and shown per second", unit: "/s", src: () => C,
+    series: [{ k: "vdec", name: "decoded", c: "--series-1" }, { k: "vshown", name: "shown", c: "--series-2" }], max: 60 },
+  { id: "host", title: "Mac host", desc: "Frames sent per second", unit: "/s", src: () => H,
+    series: [{ k: "fps", name: "sent", c: "--series-1" }], max: 60 },
+];
+const css = v => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(v).trim();
+
+function setupCharts() {
+  const root = document.getElementById("charts");
+  for (const ch of charts) {
+    const card = document.createElement("div"); card.className = "card";
+    const legend = ch.series.length > 1
+      ? `<div class="legend">${ch.series.map(s => `<span><i style="background:var(${s.c})"></i>${s.name}</span>`).join("")}</div>` : `<div class="legend"></div>`;
+    card.innerHTML = `<h2>${ch.title}</h2><div class="desc">${ch.desc}</div>${legend}<svg></svg><div class="tip"></div>`;
+    root.appendChild(card); ch.svg = card.querySelector("svg"); ch.tip = card.querySelector(".tip"); ch.card = card;
+    ch.svg.addEventListener("mousemove", e => { ch.hoverX = e.offsetX; draw(ch); });
+    ch.svg.addEventListener("mouseleave", () => { ch.hoverX = null; ch.tip.style.display = "none"; draw(ch); });
+  }
+}
+const fmt = (v, d = 0) => v === undefined || Number.isNaN(v) ? "–" : v.toFixed(d);
+
+function draw(ch) {
+  const svg = ch.svg, W = svg.clientWidth, Hh = 150, L = 34, R = 56, T = 8, B = 18;
+  const data = ch.src().slice(-WINDOW), n = data.length;
+  let max = ch.max || 0;
+  for (const r of data) for (const s of ch.series) if (r[s.k] > max) max = r[s.k];
+  if (!ch.max) { const p = Math.pow(10, Math.floor(Math.log10(max || 1))); max = Math.ceil((max || 1) / p) * p; }
+  const xs = i => L + (W - L - R) * (WINDOW - n + i) / (WINDOW - 1), ys = v => T + (Hh - T - B) * (1 - v / max);
+  let out = "";
+  for (let g = 0; g <= 4; g++) {                      // recessive grid + y labels
+    const v = max * g / 4, y = ys(v);
+    out += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="${css(g ? "--grid" : "--axis")}" stroke-width="1"/>`;
+    out += `<text x="${L - 6}" y="${y + 4}" text-anchor="end">${fmt(v, max < 4 && ch.dec ? 1 : 0)}</text>`;
+  }
+  for (const t of [180, 120, 60, 0]) out += `<text x="${L + (W - L - R) * (1 - t / (WINDOW - 1))}" y="${Hh - 3}" text-anchor="middle">${t ? `-${t}s` : "now"}</text>`;
+  ch.series.forEach(s => {
+    let d = "", pen = false;
+    data.forEach((r, i) => { const v = r[s.k]; if (v === undefined) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${xs(i).toFixed(1)},${ys(Math.min(v, max)).toFixed(1)}`; pen = true; });
+    out += `<path d="${d}" fill="none" stroke="${css(s.c)}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    const last = n ? data[n - 1][s.k] : undefined;     // direct label at the line's end
+    if (last !== undefined) {
+      out += `<circle cx="${xs(n - 1)}" cy="${ys(Math.min(last, max))}" r="4" fill="${css(s.c)}" stroke="${css("--surface-1")}" stroke-width="2"/>`;
+      out += `<text x="${xs(n - 1) + 8}" y="${ys(Math.min(last, max)) + 4}" style="fill:${css("--text-secondary")}">${fmt(last, ch.dec || 0)}</text>`;
+    }
+  });
+  if (ch.hoverX != null && n) {                       // crosshair + tooltip
+    const i = Math.max(0, Math.min(n - 1, Math.round((ch.hoverX - L) / (W - L - R) * (WINDOW - 1) - (WINDOW - n))));
+    const x = xs(i);
+    out += `<line x1="${x}" x2="${x}" y1="${T}" y2="${Hh - B}" stroke="${css("--axis")}" stroke-width="1"/>`;
+    ch.series.forEach(s => { const v = data[i][s.k]; if (v !== undefined)
+      out += `<circle cx="${x}" cy="${ys(Math.min(v, max))}" r="4" fill="${css(s.c)}" stroke="${css("--surface-1")}" stroke-width="2"/>`; });
+    const ago = n - 1 - i;
+    ch.tip.innerHTML = `<div class="k">${ago ? ago + " s ago" : "now"}</div>` + ch.series.map(s =>
+      `<div><i style="background:var(${s.c})"></i>${s.name}: <b>${fmt(data[i][s.k], ch.dec || 0)}</b>${ch.unit}</div>`).join("");
+    ch.tip.style.display = "block";
+    const left = x + 14 + 160 > W ? x - 170 : x + 14;
+    ch.tip.style.left = left + "px"; ch.tip.style.top = (svg.offsetTop + 10) + "px";
+  }
+  svg.innerHTML = out;
+}
+
+function tiles() {
+  const c = C[C.length - 1] || {}, h = H[H.length - 1] || {};
+  const live = !stopped && Date.now() - lastData < 4000;
+  const conn = document.getElementById("conn");
+  conn.innerHTML = `<span class="dot" style="background:var(${live ? "--good" : "--text-muted"})"></span>${live ? "live" : stopped ? "bridge stopped" : (C.length ? "no new data (bridge stopped?)" : "waiting for logs…")}`;
+  const vOk = verify && verify.bad === 0;
+  const t = [
+    ["Frames shown", fmt(c.newf), "/s", c.repeats !== undefined ? `${c.repeats} repeated, ${c.skips ?? 0} skipped` : ""],
+    ["iMac CPU", fmt(c.cpu), "%", ""],
+    ["Network", fmt(c.mbs, 2), "MB/s", h.kb !== undefined ? `${fmt(h.kb, 1)} KB per frame` : ""],
+    ["Video mode", videoActive ? "on" : "off", "", videoActive && h.vsize ? `${h.vsize} JPEG, ${fmt(c.vshown)}/s shown` : "tiles only"],
+    ["Moved windows", fmt(h.moved), "tiles/s", "copied instead of re-sent"],
+    ["Frame rate cap", h.cadence ? (h.idle || h.cadence === 1 ? "60" : (60 / h.cadence).toFixed(0)) : "–", "fps",
+      h.idle ? "nothing moving: not pacing" : (cadenceTxt || "auto")],
+    ["Drift check", verify ? (vOk ? "clean" : `${verify.bad} off`) : "–", "", verify ? `${verify.of} tiles checked, frame ${verify.frame}` : "once per second"],
+  ];
+  document.getElementById("tiles").innerHTML = t.map(([l, v, u, s], k) =>
+    `<div class="tile"><div class="label">${l}</div><div class="value">${k === 6 && verify ? `<span class="status"><span style="color:var(${vOk ? "--good" : "--crit"})">${vOk ? "✓" : "!"}</span>${v}</span>` : v}<small>${u}</small></div><div class="sub">${s}</div></div>`).join("");
+  const rows = C.slice(-30).reverse();
+  document.getElementById("table").innerHTML = `<table><tr><th>s ago</th><th>new/s</th><th>repeated</th><th>CPU %</th><th>MB/s</th><th>decoder ms</th><th>video shown</th></tr>` +
+    rows.map((r, i) => `<tr><td>${i}</td><td>${fmt(r.newf)}</td><td>${fmt(r.repeats)}</td><td>${fmt(r.cpu)}</td><td>${fmt(r.mbs, 2)}</td><td>${fmt(r.dec)}</td><td>${fmt(r.vshown)}</td></tr>`).join("") + `</table>`;
+}
+
+async function tick() {
+  try { await pull("client"); await pull("host"); } catch (e) { /* server not up yet */ }
+  if (C.length > 2000) C.splice(0, C.length - WINDOW);
+  if (H.length > 2000) H.splice(0, H.length - WINDOW);
+  tiles(); charts.forEach(draw);
+}
+setupCharts(); tick(); setInterval(tick, 1000);
+addEventListener("resize", () => charts.forEach(draw));
+</script>
+</body>
+</html>

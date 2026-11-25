@@ -57,6 +57,8 @@
 #include "turbojpeg.h"
 #include <setjmp.h>
 #include "jpeglib.h"
+#include "jerror.h"
+#include "jmemsys.h"
 
 #define RECT GL_TEXTURE_RECTANGLE_EXT
 #define KEY_Q 12
@@ -318,8 +320,9 @@ static void apply_tile(const Ready *r) {
 /* Move the destination rectangle's content from dy rows above (screen coordinates). Rows
    within a tile are 64 pixels = 128 bytes, so each row of each tile column is one memmove. */
 static void apply_copy(const CopyOp *op) {
-    int x = op->x, y = op->y, w = op->w, h = op->h, dy = op->dy;
-    if (x % TILE || x + w > FB_W || y < 0 || y + h > FB_H || y - dy < 0 || y - dy + h > FB_H || !w || !h) {
+    int x = op->x, y = op->y, w = op->w, h = op->h, dy = op->dy, dx = op->dx;
+    if (x % TILE || x + w > FB_W || y < 0 || y + h > FB_H || y - dy < 0 || y - dy + h > FB_H || !w || !h ||
+        x - dx < 0 || x - dx + w > FB_W) {
         rx.bad_packets++; return;
     }
     int c0 = x / TILE, c1 = (x + w + TILE - 1) / TILE, b = back;
@@ -330,12 +333,28 @@ static void apply_copy(const CopyOp *op) {
     for (int ty = ty0; ty <= ty1; ty++)
         for (int c = c0; c < c1; c++) {
             int i = ty * TILES_X + c;
-            if (stale[i] && !(y <= ty * TILE && y + h >= ty * TILE + TILE)) ensure_synced(i);
+            int full_rows = y <= ty * TILE && y + h >= ty * TILE + TILE;
+            int full_cols = !dx || (x <= c * TILE && x + w >= c * TILE + TILE);   /* dx = 0 moves whole tile rows */
+            if (stale[i] && !(full_rows && full_cols)) ensure_synced(i);
         }
     int step = dy > 0 ? -1 : 1, r = dy > 0 ? y + h - 1 : y;   /* don't overwrite rows not yet copied */
     for (int k = 0; k < h; k++, r += step) {
         if ((k & 31) == 0) wait_for_bus();
         int sr = r - dy;
+        if (dx) {                                    /* moved window: gather the source row, then scatter */
+            static uint16_t row[FB_W];
+            for (int sx = x - dx, done = 0; done < w; ) {
+                int si = (sr / TILE) * TILES_X + sx / TILE, off = sx % TILE, n = TILE - off;
+                if (n > w - done) n = w - done;
+                memcpy(row + done, TILE_SLOT(stale[si] ? src_buf : b, si) + (sr % TILE) * TILE + off, n * 2);
+                sx += n; done += n;
+            }
+            for (int c = c0; c < c1; c++) {
+                int n = x + w - c * TILE; if (n > TILE) n = TILE;
+                memcpy(TILE_SLOT(b, (r / TILE) * TILES_X + c) + (r % TILE) * TILE, row + (c * TILE - x), n * 2);
+            }
+            continue;
+        }
         for (int c = c0; c < c1; c++) {
             uint16_t *d = TILE_SLOT(b, (r / TILE) * TILES_X + c) + (r % TILE) * TILE;
             int si = (sr / TILE) * TILES_X + c;
@@ -493,6 +512,42 @@ static volatile uint32_t video_decoded, video_dropped; static volatile double vi
    (decode ~12.5 ms in the pipeline). Needs the G4BRIDGE_NATIVE_RGB565 library patch. */
 static int video_565 = 0;
 static int vbpp(void) { return video_565 ? 2 : 4; }
+/* libjpeg's memory backend (replaces its jmemnobs.c: these are all the symbols it defines,
+   so the linker uses ours). Each decode allocates and frees the same few large buffers;
+   with plain malloc, Leopard hands big blocks back to the kernel and every reuse faulted in
+   fresh pages (~1,000-3,500 faults/s while video played). Freed blocks are kept and reused.
+   Only the video thread uses libjpeg, so no locking. */
+#define JCACHE 48
+static struct { void *p; size_t n; } jcache[JCACHE];
+static void *jget(size_t n) {
+    int best = -1;
+    for (int k = 0; k < JCACHE; k++)
+        if (jcache[k].p && jcache[k].n >= n && jcache[k].n <= n * 2 + 4096 && (best < 0 || jcache[k].n < jcache[best].n)) best = k;
+    if (best >= 0) { void *p = jcache[best].p; jcache[best].p = NULL; return p; }
+    size_t *b = malloc(n + 16); if (!b) return NULL;
+    b[0] = n; return (char *)b + 16;                  /* remember the size for reuse */
+}
+static void jput(void *o) {
+    if (!o) return;
+    size_t n = *(size_t *)((char *)o - 16);
+    for (int k = 0; k < JCACHE; k++) if (!jcache[k].p) { jcache[k].p = o; jcache[k].n = n; return; }
+    free((char *)o - 16);
+}
+void *jpeg_get_small(j_common_ptr c, size_t n) { (void)c; return jget(n); }
+void jpeg_free_small(j_common_ptr c, void *o, size_t n) { (void)c; (void)n; jput(o); }
+void *jpeg_get_large(j_common_ptr c, size_t n) { (void)c; return jget(n); }
+void jpeg_free_large(j_common_ptr c, void *o, size_t n) { (void)c; (void)n; jput(o); }
+size_t jpeg_mem_available(j_common_ptr c, size_t min_n, size_t max_n, size_t already) {
+    (void)min_n;
+    if (c->mem->max_memory_to_use) return (size_t)c->mem->max_memory_to_use > already ? c->mem->max_memory_to_use - already : 0;
+    return max_n;
+}
+void jpeg_open_backing_store(j_common_ptr c, backing_store_ptr info, long total) {
+    (void)info; (void)total; c->err->msg_code = JERR_NO_BACKING_STORE; (*c->err->error_exit)(c);
+}
+long jpeg_mem_init(j_common_ptr c) { (void)c; return 0; }
+void jpeg_mem_term(j_common_ptr c) { (void)c; }
+
 struct jerr_jmp { struct jpeg_error_mgr pub; jmp_buf jb; };
 static void jerr_exit(j_common_ptr c) { longjmp(((struct jerr_jmp *)c->err)->jb, 1); }
 static void jerr_silent(j_common_ptr c, int lvl) { (void)c; (void)lvl; }
@@ -601,7 +656,7 @@ static void *receive_thread(void *arg) {
                         Ready e; memset(&e, 0, sizeof e);
                         e.kind = Q_COPY; e.frame = frame;
                         e.op.x = ntohs(o.x); e.op.y = ntohs(o.y); e.op.w = ntohs(o.w); e.op.h = ntohs(o.h);
-                        e.op.dy = (int16_t)ntohs((uint16_t)o.dy);
+                        e.op.dy = (int16_t)ntohs((uint16_t)o.dy); e.op.dx = (int16_t)ntohs((uint16_t)o.dx);
                         enqueue(&e);
                     }
                 }
