@@ -406,6 +406,7 @@ toolchain/             cross-toolchain build scripts, patches, CMake toolchain f
 third_party/           lz4, libjpeg-turbo 3.2.1 (small local patch: G4BRIDGE-PATCHES.md)
 PLAN.md                milestone history, measurements and reasoning
 HANDOFF.md             short state-of-the-project notes for picking up work
+ROADMAP.md             room for improvement, prioritised
 project_goals_architecture_summary.md   the original brief
 ```
 

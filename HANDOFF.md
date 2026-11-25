@@ -32,10 +32,5 @@ history and every measurement; **bench/RESULTS.md** has the iMac benchmarks.
 - `ssh imac` (192.168.2.3, direct cable, OpenSSH 5.2, RSA key). The iMac stays offline.
 - Leopard has no `pkill`/`pgrep`: use `ps -axo pid,command | grep '[.]/client'`.
 
-## Possible next steps
-- Menu app: start at login.
-- Cursor as an overlay: position and shape sent separately, drawn on top by the iMac.
-- Dragging a *playing* video drops to an even 30 fps for those seconds (content changes as it moves, so
-  it can't be copied).
-- Full-screen video is capped at 480×300 for 60 fps or 720×450 at 30. 720×450 at 60 failed even with
-  libjpeg-turbo: decode ~9–12 ms plus the GPU's texture fetch.
+## Next steps
+See **ROADMAP.md** (prioritised: resilience first, then a `make test` regression suite).
