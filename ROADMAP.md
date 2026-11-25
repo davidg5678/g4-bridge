@@ -81,3 +81,52 @@ no user session running.
 
 ### 12. Menu app: start at login (S)
 Register `G4BridgeMenu.app` as a login item (`SMAppService`), with a menu checkbox.
+
+## Portability: other iMacs and Macs
+
+Nothing beyond the Early 2003 17″ iMac G4 (1 GHz, GeForce4 MX) has been tested. This is an assessment from
+what the code assumes and from the hardware specs.
+
+### What the code assumes today
+- **A 1440×900 screen.** This is the main blocker. `FB_W`/`FB_H` are compile-time constants on both sides:
+  the 345-tile grid, the protocol, buffers, and the Mac's virtual display.
+- **A G4 or G5 with AltiVec, running Leopard (10.5).** The client is built `-mcpu=7450 -maltivec`;
+  libjpeg-turbo's SIMD needs AltiVec.
+- **A big-endian PowerPC.** RGB565 travels big-endian and goes straight to the GPU.
+- **Apple's client-storage texture path** (the GPU reads tile memory over AGP), tuned only on the
+  GeForce4 MX.
+
+### By machine
+
+| Machine | Likelihood | Notes |
+| :--- | :--- | :--- |
+| Late 2003 17″ iMac G4 (1.25 GHz, GeForce FX 5200 Ultra, 1440×900) | Very likely, no code changes | Same screen and CPU family; a faster CPU and memory bus mean more headroom. Re-measure gamma (`gammaq`) and re-tune. |
+| iMac G5 17″ (1440×900) | Likely | Big-endian, AltiVec, runs Leopard. Rev B and later have ATI GPUs, so check client storage. The cache flush is still correct with the G5's 128-byte lines. |
+| 20″ iMac G4 / G5 (1680×1050) | Needs the resolution change | Otherwise should carry over. |
+| 15″ iMac G4, eMac, iBook G4, PowerBook G4 | Needs the resolution change | Often ATI GPUs (untested). Smaller screens are easier on bandwidth. |
+| Power Mac G4/G5 | Likely, with the resolution change | Often gigabit Ethernet, which removes the ~11.8 MB/s ceiling. |
+| 2002 iMac G4s (700/800 MHz) | Not as is; possible with work | Leopard requires an ≥867 MHz G4, so they'd need Tiger (or an unofficial Leopard install). Expect ~20–30% less CPU, and I believe older, slower SDRAM. Text, scrolling and moves are probably fine; video more like an even 30 fps than 60. The 15″ models are 1024×768 with a GeForce2 MX (untested). |
+| G3 Macs (iMac G3, iBook G3) | No | No AltiVec and no Leopard. They would need a non-SIMD Tiger port. |
+| Early Intel Macs on 10.5/10.6 | Possible with a port | Little-endian, so pixels need byte-swapping. 2009–2014 iMacs have Target Display Mode anyway. |
+
+### Steps, in order
+
+#### P1. Resolution from the client (M)
+At startup, the iMac reports its screen size. The host then sizes its virtual display, tile grid,
+buffers and model to match (edge tiles already handle partial tiles). This is a protocol change. It
+opens up most other G4 and G5 Macs.
+
+#### P2. Automatic display gamma (S)
+The client reports its profile's gamma (the `bench/gammaq.c` code), and the host uses it instead of the
+fixed 1.8.
+
+#### P3. ATI GPU check (S, needs the hardware)
+- Confirm client-storage textures behave (no stale reads, no per-frame re-upload stalls).
+- Run the demo suite and the drift check.
+- `glbench` and `rectbench` cover the texture paths.
+
+#### P4. Tiger build for pre-867 MHz G4s (M)
+- Build against the MacOSX10.4u SDK from the same Xcode 3.1.4 image, with `-mmacosx-version-min=10.4`.
+- The client uses nothing Leopard-only that matters: full-screen CGL, client storage, real-time threads,
+  and the event tap all exist in 10.4. `gammaq`'s `CGDisplayCopyColorSpace` is 10.5+.
+- Untested.
