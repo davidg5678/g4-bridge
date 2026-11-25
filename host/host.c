@@ -39,6 +39,7 @@
 #include "bridge_proto.h"
 #include "lz4.h"
 #include "jpeg.h"
+#include "audiotap.h"
 
 static double now_us(void) {
     static mach_timebase_info_data_t tb;
@@ -1012,12 +1013,13 @@ static int detect_moves(CopyOp *ops, int max_ops) {
 }
 
 /* ---------------- audio (PKT_AUDIO) ----------------
-   ScreenCaptureKit's system audio (all of the Mac's sound, minus G4Bridge's own) arrives on its
-   own queue; each buffer becomes 16-bit big-endian stereo packets sent straight away on the
+   All of the Mac's sound, minus G4Bridge's own, from a muted Core Audio process tap
+   (audiotap.m: the Mac's speakers go quiet while the bridge runs), or, if that's unavailable,
+   from ScreenCaptureKit (not muted). It arrives on its own queue; each buffer becomes 16-bit big-endian stereo packets sent straight away on the
    same socket (0.19 MB/s, so no pacing). --audio-tone sends a quiet 440 Hz test tone instead.
    --no-audio turns sound off. The level is reported once a second (dBFS), which shows whether
    anything is being captured, e.g. while the Mac's own output is muted. */
-static int audio_on = 1, audio_tone = 0;
+static int audio_on = 1, audio_tone = 0, audio_rate_khz = 48;
 static uint32_t audio_pos;                               /* sample frames sent so far */
 static volatile uint32_t ast_packets, ast_frames;
 static volatile float ast_peak; static volatile double ast_sumsq;
@@ -1026,7 +1028,7 @@ static void audio_send(const float *l, const float *r, int stride, int frames) {
     while (frames > 0) {
         int n = frames < AUDIO_MAX_FRAMES ? frames : AUDIO_MAX_FRAMES;
         PktHdr ph = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_AUDIO, htonl(cur_frame), 0, htons(1) };
-        AudioHdr ah = { htonl(audio_pos), htons((uint16_t)n), 2, 48 };
+        AudioHdr ah = { htonl(audio_pos), htons((uint16_t)n), 2, (uint8_t)audio_rate_khz };
         memcpy(pkt, &ph, sizeof ph); memcpy(pkt + sizeof ph, &ah, sizeof ah);
         int16_t *o = (int16_t *)(pkt + sizeof ph + sizeof ah);
         float peak = 0; double ss = 0;
@@ -1422,7 +1424,18 @@ int main(int argc, char **argv) {
         int bw, bh; vdisplay_backing_size(&bw, &bh);
         /* Without --inject this Mac's own mouse drives the virtual display, so its pointer
            is drawn into the frames; with --inject the iMac's local cursor is the pointer. */
-        if (audio_on && !audio_tone) capture_set_audio(audio_send);
+        if (audio_on && !audio_tone) {
+            int rate = 0;
+            if (audiotap_start(audio_send, &rate) == 0 && (rate == 48000 || rate == 44100)) {
+                audio_rate_khz = rate == 44100 ? 44 : 48;
+                printf("audio: tapping the Mac's sound at %d Hz; its own speakers are muted while the bridge runs\n", rate);
+            } else {
+                if (rate) audiotap_stop();
+                printf("audio: process tap unavailable%s; using ScreenCaptureKit (the Mac keeps playing too)\n",
+                       rate ? " at this sample rate" : "");
+                capture_set_audio(audio_send);
+            }
+        }
         if (capture_start(vid, bw, bh, FB_W, FB_H, (int)fps, &aa, !inject)) return 4;
         printf("capturing %dx%d -> %dx%d\n", bw, bh, FB_W, FB_H);
         printf("capturing the virtual display\n");

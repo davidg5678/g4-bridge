@@ -20,5 +20,7 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>G4Bridge streams this Mac's virtual display to the iMac G4 over the direct Ethernet cable (192.168.2.x). It does not contact any other device.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>G4Bridge plays this Mac's sound on the iMac G4 while the bridge runs, and mutes the Mac's own speakers meanwhile.</string>
 </dict>
 </plist>

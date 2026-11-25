@@ -158,7 +158,7 @@ typedef struct {
     uint32_t pos;                /* index of the first sample frame */
     uint16_t frames;             /* sample frames in this packet */
     uint8_t  channels;           /* 2 */
-    uint8_t  rate_khz;           /* 48 */
+    uint8_t  rate_khz;           /* 48 = 48000 Hz, 44 = 44100 Hz (the Mac's output rate) */
 } AudioHdr;                      /* 8 bytes */
 #define AUDIO_RATE 48000
 #define AUDIO_MAX_FRAMES 1024    /* per packet: 4 KB at stereo 16-bit */

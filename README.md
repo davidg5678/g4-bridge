@@ -21,7 +21,7 @@ What it does today:
 | Video | Detected automatically, sent as one JPEG rectangle and upscaled on the GPU: 480×300 at 60 fps or 720×450 at 30 fps, ~1–1.5 MB/s |
 | Other heavy motion | Tiles downscaled to 1/2 or 1/4; the frame rate locks to an even 60/30/20 if the iMac falls behind |
 | Pointer | The Mac's pointer is drawn into the picture |
-| Sound | All of the Mac's audio, uncompressed 48 kHz stereo (~0.19 MB/s), played on the iMac ~60 ms behind to match the picture |
+| Sound | All of the Mac's audio (the Mac's speakers muted meanwhile), uncompressed 48 kHz stereo, played on the iMac ~90 ms behind to match the picture |
 | Correctness | A built-in drift check compares the iMac's memory with the Mac's model every second |
 
 Input forwarding from the iMac's keyboard and mouse exists, but it's **off** by the owner's choice
@@ -198,13 +198,19 @@ updates within a second.
 
 ### Sound
 
-The host captures **all** of the Mac's audio (ScreenCaptureKit, the same Screen & System Audio
-Recording permission). It sends it uncompressed, and the iMac plays it through Leopard's AudioQueue.
-- The Mac's own speakers keep playing too, slightly ahead of the iMac, so mute or turn down the Mac.
-- The host log and dashboard show the captured level, so you can check that muting the Mac doesn't also
-  silence what's sent.
+The host takes **all** of the Mac's audio, except G4Bridge's own, through a Core Audio process tap
+(macOS 14.2+). The tap **mutes the Mac's own speakers while the bridge runs**: it's as if the iMac were the
+speaker. Stopping the bridge brings them back.
+- The audio is sent uncompressed (48 kHz stereo 16-bit, ~0.19 MB/s) and played by the iMac's real-time
+  audio output about 90 ms behind, to line up with the picture.
+- **Permission:** the first run asks for **System Audio Recording**. It's listed under Privacy & Security
+  → Screen & System Audio Recording → System Audio Recording Only.
+- If the tap isn't available, the host falls back to ScreenCaptureKit audio, and then the Mac keeps playing
+  too.
+- The host log and dashboard show the captured level.
 - `--no-audio` turns it off, on either side.
-- `--audio-delay MS` on the client (default 60) lines sound up with the picture.
+- `--audio-delay MS` on the client (default 90) shifts sound against the picture.
+- The menu has **Send Mac Audio to the iMac**.
 
 ### Input forwarding (off by default)
 
@@ -261,6 +267,8 @@ into the picture whenever `--inject` is off.
   - **Pacing and flow control:** 8872-byte datagrams (six IP fragments), paced at 90 Mbit/s, with at most
     2 frames ahead of the iMac.
   - **Shutdown:** the host exits 5 s after the iMac goes silent.
+- **`audiotap.m`:** the muted system-audio tap: a process tap read through a private aggregate device,
+  removed on exit.
 - **`jpeg.m`:** ImageIO JPEG encoding with colour-profile segments stripped; profiled JPEGs decoded
   3–4× slower on the G4.
 - **`menubar.m`:** the menu-bar app.
@@ -282,9 +290,11 @@ into the picture whenever `--inject` is off.
   (`kCGLPFABackingStore`), then the video quad, and swaps at vsync.
 - **Drift check:** each frame checksums 1/60 of the tiles (PKT_VERIFY), so every tile is checked once a
   second against the host's model.
-- **Sound:** a 1 s ring buffer, placed by sample position (gaps become silence), feeds a Leopard
-  AudioQueue. Playback starts once the delay is buffered. If the fill drifts (the two clocks differ),
-  one frame in 200 is skipped or repeated.
+- **Sound:** a 1 s ring buffer, placed by sample position (gaps become silence), feeds the default output
+  Audio Unit on Core Audio's real-time thread.
+  - The playback speed adapts within ±0.5% to the average fill, with interpolation; the two clocks differ
+    slightly. No samples are dropped or repeated, since each was an audible click.
+  - Running dry fades out. More than 100 ms late (a burst after a stall) catches up at once.
 - **Shutdown:** the client exits 10 s after the host goes silent. Control-Option-Command-Q quits.
 
 ### Protocol (`proto/bridge_proto.h`, version 8, UDP port 47100 on the iMac / 47101 on the Mac)
@@ -335,7 +345,7 @@ Client (`./client …` on the iMac, or `CLIENT_ARGS`):
 | `--no-lazy-sync`, `--no-cache-flush`, `--no-verify` | turn off a mechanism, for comparison |
 | `--video-565` | decode video to RGB565, which needs the bundled libjpeg-turbo patch (slower: no SIMD) |
 | `--decoder-prio rt\|N`, `--display-normal`, `--decoder-budget MS` | thread priorities (real-time is the default) |
-| `--no-audio`, `--audio-delay MS` | no sound; audio buffer/delay (default 60 ms) |
+| `--no-audio`, `--audio-delay MS` | no sound; audio buffer/delay (default 90 ms) |
 | `--input` | capture the iMac's keyboard and mouse (off by the owner's choice) |
 
 `tools/g4bridge.conf` keys:
