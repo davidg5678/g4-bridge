@@ -54,6 +54,7 @@
 #include <OpenGL/glext.h>
 #include "bridge_proto.h"
 #include "lz4.h"
+#include "turbojpeg.h"
 
 #define RECT GL_TEXTURE_RECTANGLE_EXT
 #define KEY_Q 12
@@ -445,6 +446,71 @@ static void *decode_thread(void *arg) {
     }
 }
 
+/* ---------------- video rectangle (PKT_VIDEO) ----------------
+   The receive thread reassembles each frame's JPEG and leaves it in a mailbox (newest wins).
+   The video thread (real-time) decodes it with libjpeg-turbo (AltiVec; 2.3x faster than
+   Leopard's ImageIO: 720x450 in 7.5 ms, bench/RESULTS.md) straight into one of four
+   client-storage BGRA texture buffers; the display draws decoded pictures as a single
+   GL_LINEAR quad over the rectangle, oldest first, one per refresh (a jitter buffer, like
+   the tile copies: decode times vary, so two can finish within one refresh). Roles: vfront
+   (GPU reads), vq (decoded, waiting), vdecoding (being written); nothing writes what the
+   GPU reads. */
+#define VNB 4
+#define VMAXQ 2
+static uint8_t *vmem[VNB];
+static pthread_mutex_t vlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vcond = PTHREAD_COND_INITIALIZER;
+static uint8_t *vin_buf[3]; static int vin_len, vin_slot, vin_new, vin_busy = -1;   /* mailbox (vlock); busy = being decoded */
+static VideoHdr vin_hdr;                                                       /* host order */
+static int vfront = 0, vdecoding = 1, vq[VNB], vqn; static double vqtime[VNB];   /* (vlock) */
+static VideoHdr vbuf_hdr[VNB];                                                 /* what each buffer shows */
+static volatile uint32_t video_decoded, video_dropped; static volatile double video_decode_us;
+
+static void video_received(const VideoHdr *h, const uint8_t *data) {
+    pthread_mutex_lock(&vlock);
+    if (vin_new) video_dropped++;                    /* the previous one was never decoded */
+    int k = 0; while (k == vin_slot || k == vin_busy) k++;   /* never the newest-unread or the one being decoded */
+    vin_slot = k; memcpy(vin_buf[vin_slot], data, h->total_len);
+    vin_len = (int)h->total_len; vin_hdr = *h; vin_new = 1;
+    pthread_cond_signal(&vcond);
+    pthread_mutex_unlock(&vlock);
+}
+
+static void *video_thread(void *arg) {
+    (void)arg;
+    set_realtime(16687, 9000);
+    tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+    for (;;) {
+        pthread_mutex_lock(&vlock);
+        while (!vin_new && running) pthread_cond_wait(&vcond, &vlock);
+        if (!running) { pthread_mutex_unlock(&vlock); break; }
+        VideoHdr h = vin_hdr; int len = vin_len; uint8_t *src = vin_buf[vin_slot]; vin_new = 0; vin_busy = vin_slot;
+        int b = vdecoding;
+        pthread_mutex_unlock(&vlock);
+        double t0 = now_us();
+        int ok = !tj3DecompressHeader(tj, src, len) && tj3Get(tj, TJPARAM_JPEGWIDTH) == h.jw &&
+                 tj3Get(tj, TJPARAM_JPEGHEIGHT) == h.jh &&
+                 !tj3Decompress8(tj, src, len, vmem[b], h.jw * 4, TJPF_ARGB);   /* A,R,G,B bytes = GL BGRA/8888_REV */
+        video_decode_us += now_us() - t0;
+        pthread_mutex_lock(&vlock);
+        vin_busy = -1;
+        if (!ok) { pthread_mutex_unlock(&vlock); continue; }
+        vbuf_hdr[b] = h;
+        vq[vqn] = b; vqtime[vqn] = now_us(); vqn++;
+        if (vqn > VMAXQ) {                           /* too far behind: drop the oldest */
+            memmove(vq, vq + 1, (vqn - 1) * sizeof vq[0]); memmove(vqtime, vqtime + 1, (vqn - 1) * sizeof vqtime[0]);
+            vqn--; video_dropped++;
+        }
+        int used[VNB] = { 0 }; used[vfront] = 1;
+        for (int k = 0; k < vqn; k++) used[vq[k]] = 1;
+        for (int k = 0; k < VNB; k++) if (!used[k]) { vdecoding = k; break; }
+        video_decoded++;
+        pthread_mutex_unlock(&vlock);
+    }
+    tj3Destroy(tj);
+    return NULL;
+}
+
 /* ---------------- receive thread ---------------- */
 static void *receive_thread(void *arg) {
     (void)arg;
@@ -487,6 +553,22 @@ static void *receive_thread(void *arg) {
                         e.op.dy = (int16_t)ntohs((uint16_t)o.dy);
                         enqueue(&e);
                     }
+                }
+            } else if (h.type == PKT_VIDEO && (size_t)n >= sizeof h + sizeof(VideoHdr)) {
+                static uint8_t *asm_buf; static uint32_t asm_frame, asm_got; static int asm_on;
+                if (!asm_buf) asm_buf = valloc(VIDEO_MAX_BYTES);
+                VideoHdr v; memcpy(&v, pkt + sizeof h, sizeof v);
+                v.x = ntohs(v.x); v.y = ntohs(v.y); v.w = ntohs(v.w); v.h = ntohs(v.h);
+                v.jw = ntohs(v.jw); v.jh = ntohs(v.jh); v.total_len = ntohl(v.total_len);
+                v.offset = ntohl(v.offset); v.len = ntohs(v.len);
+                if (v.total_len > VIDEO_MAX_BYTES || v.offset + v.len > v.total_len || sizeof h + sizeof v + v.len > (size_t)n ||
+                    !v.jw || !v.jh || v.jw > VIDEO_MAX_W || v.jh > VIDEO_MAX_H || v.x + v.w > FB_W || v.y + v.h > FB_H) {
+                    rx.bad_packets++;
+                } else {
+                    if (!asm_on || asm_frame != frame) { asm_on = 1; asm_frame = frame; asm_got = 0; }
+                    memcpy(asm_buf + v.offset, pkt + sizeof h + sizeof v, v.len);
+                    asm_got += v.len;
+                    if (asm_got == v.total_len) { video_received(&v, asm_buf); asm_on = 0; }
                 }
             } else if (h.type == PKT_FRAME_END) {
                 Ready e; memset(&e, 0, sizeof e);
@@ -677,7 +759,7 @@ static int setup_display(int *sw, int *sh) {
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, *sw, *sh, 0, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_DITHER);
-    return 0;                                /* local cursor stays visible: instant pointer feedback */
+    return 0;
 }
 
 
@@ -708,6 +790,8 @@ int main(int argc, char **argv) {
             for (int y = 0; y < tile_h(i); y++)
                 for (int x = 0; x < tile_w(i); x++) TILE_SLOT(b, i)[y * TILE + x] = start_color(i);
     }
+    for (int b = 0; b < VNB; b++) { vmem[b] = valloc((size_t)VIDEO_MAX_W * VIDEO_MAX_H * 4); memset(vmem[b], 0, (size_t)VIDEO_MAX_W * VIDEO_MAX_H * 4); }
+    for (int k = 0; k < 3; k++) vin_buf[k] = valloc(VIDEO_MAX_BYTES);
     pool_mem = valloc((size_t)NBUF * TBUF);
     for (int i = 0; i < NBUF; i++) pool_free[pool_n++] = pool_mem + (size_t)i * TBUF;
 
@@ -744,9 +828,15 @@ int main(int argc, char **argv) {
     pthread_t rt, dt;
     pthread_create(&rt, NULL, receive_thread, NULL);
     pthread_create(&dt, NULL, decode_thread, NULL);
+    pthread_t vt; pthread_create(&vt, NULL, video_thread, NULL);
+    GLuint vtex[VNB]; int vtex_w[VNB] = { 0 }, vtex_h[VNB] = { 0 };
+    glGenTextures(VNB, vtex);
+    uint32_t video_shown = 0, vhist[5] = { 0 }; double video_last_t = 0;
     pthread_t it;
+    /* With --input the iMac's own cursor is the pointer (instant feedback). Without it, the
+       Mac's pointer arrives drawn into the frames, so the idle local cursor is hidden. */
     if (use_input) pthread_create(&it, NULL, input_thread, NULL);
-    else printf("input forwarding off (--input enables it)\n");
+    else { CGDisplayHideCursor(kCGDirectMainDisplay); printf("input forwarding off (--input enables it); local cursor hidden\n"); }
 
     static uint32_t shown_ver[N_TILES];         /* version of each tile in the GL back buffer */
     memset(shown_ver, 0xFF, sizeof shown_ver);  /* first frame draws everything */
@@ -780,7 +870,14 @@ int main(int argc, char **argv) {
             have_new = 1;
         }
         pthread_mutex_unlock(&flip_lock);
-        if (!have_new) { saw_empty = 1; usleep(1000); goto housekeeping; }
+        int have_video = 0;
+        pthread_mutex_lock(&vlock);
+        if (vqn > 0 && (vqn >= 2 || now_us() - vqtime[0] >= refresh_us * 0.5)) {   /* old front's last draw passed its fence */
+            vfront = vq[0]; memmove(vq, vq + 1, (vqn - 1) * sizeof vq[0]); memmove(vqtime, vqtime + 1, (vqn - 1) * sizeof vqtime[0]);
+            vqn--; have_video = 1;
+        }
+        pthread_mutex_unlock(&vlock);
+        if (!have_new && !have_video) { saw_empty = 1; usleep(1000); goto housekeeping; }
         {
         gpu_busy = 1;
         int fb = front;                          /* only this thread changes front */
@@ -814,6 +911,29 @@ int main(int argc, char **argv) {
             }
             if (bound) glEnd();
         }
+        if (have_video) {                        /* the video picture, scaled over its rectangle */
+            int b = vfront; VideoHdr vh = vbuf_hdr[b];
+            glBindTexture(RECT, vtex[b]);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, vh.jw);
+            if (vtex_w[b] != vh.jw || vtex_h[b] != vh.jh) {   /* sized to the picture: the driver DMAs all of it */
+                glTexParameteri(RECT, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(RECT, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(RECT, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(RECT, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTextureRangeAPPLE(RECT, VIDEO_MAX_W * VIDEO_MAX_H * 4, vmem[b]);
+                glTexParameteri(RECT, GL_TEXTURE_STORAGE_HINT_APPLE, GL_STORAGE_SHARED_APPLE);
+                glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_TRUE);
+                glTexImage2D(RECT, 0, GL_RGB8, vh.jw, vh.jh, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, vmem[b]);
+                vtex_w[b] = vh.jw; vtex_h[b] = vh.jh;
+            } else glTexSubImage2D(RECT, 0, 0, 0, vh.jw, vh.jh, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, vmem[b]);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, TILE);
+            glBegin(GL_QUADS);
+            glTexCoord2f(0, 0);           glVertex2i(vh.x, vh.y);
+            glTexCoord2f(vh.jw, 0);       glVertex2i(vh.x + vh.w, vh.y);
+            glTexCoord2f(vh.jw, vh.jh);   glVertex2i(vh.x + vh.w, vh.y + vh.h);
+            glTexCoord2f(0, vh.jh);       glVertex2i(vh.x, vh.y + vh.h);
+            glEnd();
+        }
         glSetFenceAPPLE(fence);
         glFlush();
         {   double c0 = thread_cpu_us();
@@ -837,7 +957,12 @@ int main(int argc, char **argv) {
             CGLFlushDrawable(ctx);           /* swap (a copy, with the backing store) at vblank */
             flush_us += thread_cpu_us() - c0; }
         frames_presented++;
-        {   /* judder: was every refresh a new frame (repeats), and every host frame shown (skips)? */
+        if (have_video) {
+            double tv = now_us();
+            if (video_last_t > 0) { int r = (int)((tv - video_last_t) / refresh_us + 0.5); vhist[r < 1 ? 1 : r > 4 ? 4 : r]++; }
+            video_last_t = tv; video_shown++;
+        }
+        if (have_new) {   /* judder: was every refresh a new frame (repeats), and every host frame shown (skips)? */
             static double last_t; static uint32_t last_frame;
             double t_now = now_us();
             uint32_t fr = buf_frame[fb];
@@ -884,6 +1009,12 @@ int main(int argc, char **argv) {
             if (lag_n) printf("frame ends: arrived gapped %u | decoded after arrival: avg %.1f ms, max %.1f ms, %u over 10 ms\n",
                               arrive_gapped, lag_sum_us / lag_n / 1000, lag_max_us / 1000, lag_over10);
             arrive_gapped = 0; lag_sum_us = lag_max_us = 0; lag_n = lag_over10 = 0;
+            if (video_decoded || video_shown) {
+                printf("video: decoded %u/s (%.1f ms each), shown %u/s, dropped %u | held 1:%u 2:%u 3:%u 4+:%u refreshes\n",
+                       video_decoded, video_decoded ? video_decode_us / video_decoded / 1000 : 0, video_shown, video_dropped,
+                       vhist[1], vhist[2], vhist[3], vhist[4]);
+                video_decoded = video_dropped = video_shown = 0; video_decode_us = 0; memset(vhist, 0, sizeof vhist);
+            }
             printf("decoder held off for the GPU: %.0f ms/s\n", bus_wait_us / 1000); bus_wait_us = 0;
             printf("worst frame: %.1f ms wall, %.1f ms on CPU | copies %.1f, tiles %.1f, sync %.1f ms\n",
                    worst_wall / 1000, worst_cpu / 1000, worst_copy / 1000, worst_tile / 1000, worst_sync / 1000);
@@ -917,6 +1048,8 @@ int main(int argc, char **argv) {
     pthread_join(rt, NULL);
     pthread_mutex_lock(&rq_lock); pthread_cond_broadcast(&rq_cond); pthread_mutex_unlock(&rq_lock);
     pthread_join(dt, NULL);
+    pthread_mutex_lock(&vlock); pthread_cond_broadcast(&vcond); pthread_mutex_unlock(&vlock);
+    pthread_join(vt, NULL);
     if (use_input) pthread_join(it, NULL);
     printf("exit: %u frames presented, %u tiles applied, %u dropped, %u bad packets\n",
            frames_presented, rx.tiles_applied, rx.tiles_dropped, rx.bad_packets);

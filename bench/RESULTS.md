@@ -128,3 +128,18 @@ Removing the bridge cut median RTT by about 0.4–0.5 ms. What remains is the wi
 | 1440×900, no decode | max | 30/s | 2 | the GPU's 5 MB/frame texture DMA alone |
 
 Unpaced decoding with a real-time thread starves the display (4 fps shown), so a video decoder must be paced to its target rate. One scaled quad has no tile seams.
+
+**libjpeg-turbo 3.2.1** (AltiVec SIMD, cross-built with `toolchain/ppc-darwin9.cmake`), `jpegbench -t`, decoding to ARGB:
+
+| | ImageIO | libjpeg-turbo | fast DCT + upsampling |
+| :--- | ---: | ---: | ---: |
+| 1440×900 | ~62 ms | 27.5 ms | 24.9 ms |
+| 720×450 | 17.1 ms | **7.5 ms** | 6.9 ms |
+| 480×300 | 8.6 ms | **3.7 ms** | 3.2 ms |
+
+That's 2.3× faster. The fast options gain little, so they're off.
+
+**In the bridge** (demo video, full screen, 45 s):
+- **480×300 at 60 fps:** 43 of 45 seconds a perfect 60, every picture shown once. Decode 4.4 ms, iMac CPU ~63%, 17 KB/frame (~1 MB/s).
+- **ImageIO at the same settings:** 15 of 45 seconds perfect, ~85% CPU, cadence swinging 60↔30.
+- **720×450 at 60 fps:** didn't hold (9 ms decode plus 1.3 MB/frame of texture for the GPU). It runs as an even 30, so the host uses it only for `--video-fps 30`.

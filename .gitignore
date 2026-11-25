@@ -15,3 +15,6 @@
 /bench/data/*.txt
 
 .DS_Store
+
+# Downloaded source archives (third_party/<name> holds the unpacked copy)
+/third_party/dl/

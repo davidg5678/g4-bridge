@@ -236,6 +236,15 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **Cadence (`--cadence auto|1|2|3`, host).** While there's motion, frames go out on an even grid at 60/30/20 fps. Auto steps down when the iMac falls behind: it showed under 90% of the frames sent, or flow wait exceeded 150 ms/s, for 2 s. It steps back up after 5 s of headroom, doubling the hold (up to 60 s) when a step up quickly fails. Frames without recent motion are never held back. `--cadence 2` on demo video: every frame held exactly 2 refreshes.
 - The client's judder line now has a histogram of how many refreshes each frame stayed up.
 
+### Video as one JPEG rectangle (2026-11-24, protocol v6)
+- **Host:** finds a region that keeps changing (tiles changing in ≥6 of the last 8 frames, scrolls excluded, the same box for 8 frames) and sends it as one downscaled JPEG per frame (PKT_VIDEO, ImageIO, profile segments stripped). Tiles under it aren't sent; when it stops, they're re-sent sharp.
+  - Sizes: 480×300 at 60 fps (default), 720×450 with `--video-fps 30`.
+  - `--no-video` turns it off; `--video-quality` (ImageIO scale, default 0.5 ≈ JPEG q78).
+- **Client:** a real-time thread decodes with **libjpeg-turbo** (vendored in `third_party/libjpeg-turbo`, built by the Makefile via CMake) into four client-storage BGRA textures. A small queue shows one picture per refresh. Drawn as one GL_LINEAR quad over the tiles, so no seams.
+- **Result** (full-screen demo video): perfect 60 fps nearly every second, ~63% iMac CPU, ~1 MB/s. The old path was 1/4-scale tiles at ~7 MB/s.
+- **Cursor:** without `--inject`, the Mac's pointer is captured into the frames and the iMac hides its own idle cursor.
+- **Not yet tested:** real video playback on the bridge display, and the cursor on the real screen.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

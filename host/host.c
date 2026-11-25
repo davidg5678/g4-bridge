@@ -45,6 +45,7 @@
 #include "capture.h"
 #include "bridge_proto.h"
 #include "lz4.h"
+#include "jpeg.h"
 
 static double now_us(void) {
     static mach_timebase_info_data_t tb;
@@ -496,6 +497,88 @@ static void send_copies(const CopyOp *ops, int n) {
     send_raw(buf, len);                 /* twice: a lost copy corrupts until refresh */
 }
 
+/* ---------------- video rectangle (PKT_VIDEO) ---------------- */
+#define VSCALE 7                        /* model scale of tiles the video covers (host only) */
+static int use_video = 1, video_fps = 60;
+static double video_quality = 0.5;      /* ImageIO scale: 0.5 is about JPEG quality 78 */
+static struct { int active, x0, y0, x1, y1; } vr;   /* in tiles, inclusive */
+static uint32_t vst_frames, vst_bytes, vst_jw, vst_jh, vst_w, vst_h;
+static inline int in_video(int i) {
+    int tx = i % TILES_X, ty = i / TILES_X;
+    return vr.active && tx >= vr.x0 && tx <= vr.x1 && ty >= vr.y0 && ty <= vr.y1;
+}
+
+/* Find a region that keeps moving: the bounding box of tiles that changed in at least 6 of
+   the last 8 frames (scrolls excluded), at least 12 tiles filling half the box, the same box
+   (+-1 tile) for 8 frames. It ends when under a fifth of its tiles changed in the last two
+   frames for 15 frames. A dragged window never holds still long enough to qualify. */
+static void video_detect(void) {
+    static int cx0, cy0, cx1, cy1, cand_frames, quiet;
+    int x0 = TILES_X, y0 = TILES_Y, x1 = -1, y1 = -1, n = 0;
+    for (int i = 0; i < N_TILES; i++)
+        if (!scrolling[i] && __builtin_popcount(motion_bits[i]) >= 6) {
+            int tx = i % TILES_X, ty = i / TILES_X; n++;
+            if (tx < x0) x0 = tx; if (tx > x1) x1 = tx; if (ty < y0) y0 = ty; if (ty > y1) y1 = ty;
+        }
+    int valid = n >= 12 && n * 2 >= (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (valid && abs(x0 - cx0) <= 1 && abs(y0 - cy0) <= 1 && abs(x1 - cx1) <= 1 && abs(y1 - cy1) <= 1) cand_frames++;
+    else if (valid) { cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1; cand_frames = 1; }
+    else cand_frames = 0;
+    if (cand_frames >= 8 && (!vr.active || cx0 != vr.x0 || cy0 != vr.y0 || cx1 != vr.x1 || cy1 != vr.y1)) {
+        if (!vr.active) printf("video: rectangle %d,%d %dx%d tiles\n", cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+        vr.active = 1; vr.x0 = cx0; vr.y0 = cy0; vr.x1 = cx1; vr.y1 = cy1; quiet = 0;
+    }
+    if (vr.active) {
+        int moving = 0, total = 0;
+        for (int ty = vr.y0; ty <= vr.y1; ty++)
+            for (int tx = vr.x0; tx <= vr.x1; tx++) { total++; moving += (motion_bits[ty * TILES_X + tx] & 3) != 0; }
+        quiet = moving * 5 < total ? quiet + 1 : 0;
+        if (quiet >= 15) { vr.active = 0; printf("video: stopped\n"); }
+    }
+}
+
+/* One downscaled JPEG of the rectangle: the smallest integer reduction that fits the iMac's
+   budget: ~150k pixels (480x300) at 60 fps, ~330k (720x450) at 30. libjpeg-turbo decodes
+   720x450 in 7.5 ms, but at 60 fps that plus the GPU fetching 1.3 MB of texture per frame
+   didn't hold (bench/RESULTS.md section 6). */
+static int send_video(void) {
+    static uint8_t xrgb[FB_W * FB_H * 4], jbuf[VIDEO_MAX_BYTES];
+    static uint8_t pkt[MAX_DATAGRAM];
+    int x = vr.x0 * TILE, y = vr.y0 * TILE;
+    int w = ((vr.x1 + 1) * TILE < FB_W ? (vr.x1 + 1) * TILE : FB_W) - x;
+    int h = ((vr.y1 + 1) * TILE < FB_H ? (vr.y1 + 1) * TILE : FB_H) - y;
+    int budget = video_fps >= 60 ? 150000 : 330000, d = 1;
+    while ((w / d) * (h / d) > budget) d++;
+    int jw = w / d, jh = h / d, n2 = d * d;
+    for (int oy = 0; oy < jh; oy++)
+        for (int ox = 0; ox < jw; ox++) {
+            int r = 0, g = 0, b = 0;
+            for (int yy = 0; yy < d; yy++) {
+                const uint16_t *row = cur + (y + oy * d + yy) * FB_W + x + ox * d;
+                for (int xx = 0; xx < d; xx++) {
+                    uint16_t v = ntohs(row[xx]);
+                    r += ((v >> 11) * 527 + 23) >> 6; g += (((v >> 5) & 63) * 259 + 33) >> 6; b += ((v & 31) * 527 + 23) >> 6;
+                }
+            }
+            uint8_t *o = xrgb + (oy * jw + ox) * 4;
+            o[0] = 255; o[1] = (uint8_t)(r / n2); o[2] = (uint8_t)(g / n2); o[3] = (uint8_t)(b / n2);
+        }
+    int n = jpeg_encode_xrgb(xrgb, jw, jh, jw * 4, video_quality, jbuf, sizeof jbuf);
+    if (!n) return 0;
+    flush_dgram();
+    int room = MAX_DATAGRAM - (int)sizeof(PktHdr) - (int)sizeof(VideoHdr);
+    for (int off = 0; off < n; off += room) {
+        int len = n - off < room ? n - off : room;
+        PktHdr ph = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_VIDEO, htonl(cur_frame), htons(dgram_seq++), htons(1) };
+        VideoHdr vh = { htons((uint16_t)x), htons((uint16_t)y), htons((uint16_t)w), htons((uint16_t)h),
+                        htons((uint16_t)jw), htons((uint16_t)jh), htonl((uint32_t)n), htonl((uint32_t)off), htons((uint16_t)len) };
+        memcpy(pkt, &ph, sizeof ph); memcpy(pkt + sizeof ph, &vh, sizeof vh); memcpy(pkt + sizeof ph + sizeof vh, jbuf + off, len);
+        send_raw(pkt, sizeof ph + sizeof vh + len);
+    }
+    vst_frames++; vst_bytes += n; vst_jw = jw; vst_jh = jh; vst_w = w; vst_h = h;
+    return n;
+}
+
 static void send_frame_end(uint32_t input_seq) {
     flush_dgram();
     struct { PktHdr h; FrameEnd fe; } __attribute__((packed)) m = {
@@ -755,20 +838,28 @@ static void *frame_loop(void *arg) {
         }
 
         /* 4. what to send */
+        if (use_video) video_detect();
         for (int i = 0; i < N_TILES; i++) dirty[i] = (uint8_t)tile_differs(cur, shown, i);
         dgram_seq = 0; begin_dgram();
         send_copies(ops, nops);
         st.ops += nops;
         double bytes = 0;
+        if (vr.active) {                                /* the moving region as one JPEG */
+            int any = 0;
+            for (int i = 0; i < N_TILES; i++) if (in_video(i) && dirty[i]) { any = 1; break; }
+            if (any) bytes += send_video();
+            for (int i = 0; i < N_TILES; i++) if (in_video(i)) { if (any) model_update(i, VSCALE); dirty[i] = 0; }
+            if (video_fps <= 30 && !cadence_fixed && cadence < 2) cadence = 2;
+        }
         int sent_trickle = 0;
         /* Motion tiles are downscaled only when sending them sharp wouldn't fit the frame's
            byte budget (small changes like text and pointer updates stay sharp). Then one scale
            for all of them, so neighbouring tiles match: 1/2 if that fits, otherwise 1/4. */
         int n_motion = 0, n_static = 0;
-        for (int i = 0; i < N_TILES; i++) if (dirty[i]) {
+        for (int i = 0; i < N_TILES; i++) if (dirty[i] && !in_video(i)) {
             if (use_scale && !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3) n_motion++; else n_static++;
         }
-        motion_age = n_motion >= 8 ? 0 : motion_age + 1;
+        motion_age = n_motion >= 8 || vr.active ? 0 : motion_age + 1;
         double est_static = n_static * 1500.0;
         int motion_sc = est_static + n_motion * avg_motion_bytes[0] <= frame_budget ? 0
                       : est_static + n_motion * avg_motion_bytes[1] <= frame_budget ? 1 : 2;
@@ -778,6 +869,7 @@ static void *frame_loop(void *arg) {
         for (int pass = 0; pass < 4; pass++) {
             for (int k = 0; k < N_TILES; k++) {
                 int i = pass == 3 ? (trickle_pos + k) % N_TILES : k;
+                if (in_video(i)) continue;
                 int motion = !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3, sc = 0;
                 if (pass == 0) { if (!dirty[i] || (use_scale && motion)) continue; }
                 else if (pass == 1) { if (!dirty[i] || !use_scale || !motion) continue;
@@ -825,7 +917,7 @@ static void *frame_loop(void *arg) {
                     if (behind) { over_s++; good_s = 0; }
                     else { over_s = 0; if (st.wait_us < 30000) good_s++; }
                     if (over_s >= 2 && cadence < 3) {
-                        if (t - last_down < 4e6) hold_s = hold_s * 2 > 60 ? 60 : hold_s * 2;   /* stepping down failed: wait longer */
+                        if (t - last_down < 12e6) hold_s = hold_s * 2 > 60 ? 60 : hold_s * 2;   /* the faster rate failed again soon: wait longer */
                         cadence++; over_s = good_s = 0;
                         printf("cadence: iMac behind (%d of %u frames shown, flow wait %.0f ms/s) -> %.0f fps\n",
                                cp, st.frames, st.wait_us / 1000, display_hz / cadence);
@@ -841,6 +933,9 @@ static void *frame_loop(void *arg) {
                    st.ops / f, st.rows / f, st.enc / 1024.0 / f, stat_bytes / 1e6, st.wait_us / 1000.0,
                    have_feedback ? (int)(cur_frame - client_applied) : -1, cadence,
                    cadence > 1 && motion_age >= 30 ? " (idle: not pacing)" : "");
+            if (vst_frames) printf("      video: %u frames/s, %ux%u sent as %ux%u JPEG, %.1f KB/frame\n",
+                                   vst_frames, vst_w, vst_h, vst_jw, vst_jh, vst_bytes / 1024.0 / vst_frames);
+            vst_frames = vst_bytes = 0;
             if (screen_source) printf("      pipeline %.1f ms/frame | captures bunched %u gapped %u | sends bunched %u gapped %u\n",
                                       capture_process_ms(), cap_bunched, cap_gapped, send_bunched, send_gapped);
             cap_bunched = cap_gapped = send_bunched = send_gapped = 0;
@@ -868,6 +963,9 @@ int main(int argc, char **argv) {
             if (cadence_fixed) cadence = cadence_fixed;
             i++; continue; }
         if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
+        if (!strcmp(a, "--no-video")) { use_video = 0; continue; }
+        if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 30 : 60; i++; continue; }
+        if (!strcmp(a, "--video-quality") && v) { video_quality = atof(v); i++; continue; }
         if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }
         if (!strcmp(a, "--inject")) { inject = 1; continue; }
         if (!strcmp(a, "--test-window")) { test_window = 1; continue; }
@@ -959,7 +1057,9 @@ int main(int argc, char **argv) {
         if (dm) CGDisplayModeRelease(dm);
         if (test_window) test_window_open(vid, inject);
         int bw, bh; vdisplay_backing_size(&bw, &bh);
-        if (capture_start(vid, bw, bh, FB_W, FB_H, (int)fps, &aa)) return 4;
+        /* Without --inject this Mac's own mouse drives the virtual display, so its pointer
+           is drawn into the frames; with --inject the iMac's local cursor is the pointer. */
+        if (capture_start(vid, bw, bh, FB_W, FB_H, (int)fps, &aa, !inject)) return 4;
         printf("capturing %dx%d -> %dx%d\n", bw, bh, FB_W, FB_H);
         printf("capturing the virtual display\n");
         pthread_t t;

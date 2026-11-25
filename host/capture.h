@@ -33,8 +33,9 @@ void test_window_open(uint32_t display_id, int take_focus);
 
 /* Starts capturing display_id at w x h pixels, delivering ow x oh frames through the text
    pipeline (aa.h), up to fps. Blocks until the stream runs. Returns 0 on success; on failure
-   prints why (e.g. Screen Recording not allowed). */
-int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa);
+   prints why (e.g. Screen Recording not allowed). show_cursor draws this Mac's pointer into
+   the frames (when the iMac isn't the input device, that's how you see where it is). */
+int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa, int show_cursor);
 
 /* New pipeline settings; the newest captured frame is re-rendered right away. */
 void capture_set_aa(const AAConfig *c);

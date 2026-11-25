@@ -36,11 +36,19 @@ build/ppc/netbench: bench/netbench.c bench/common.h | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $<
 
 # ---- Milestone 1: client (iMac) and host (Mac) ----
-build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o | build/ppc
-	$(PPC_CC) $(PPC_CFLAGS) -Iproto -o $@ $< build/ppc/lz4.o -framework OpenGL -framework ApplicationServices
+build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o build/ljt/libturbojpeg.a | build/ppc
+	$(PPC_CC) $(PPC_CFLAGS) -Iproto -Ithird_party/libjpeg-turbo/src -o $@ $< build/ppc/lz4.o build/ljt/libturbojpeg.a \
+	  -framework OpenGL -framework ApplicationServices
 
-build/ppc/jpegbench: bench/jpegbench.c | build/ppc
-	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework ApplicationServices
+# libjpeg-turbo for the iMac (AltiVec SIMD), built with CMake: third_party/libjpeg-turbo
+LJT := build/ljt
+$(LJT)/libturbojpeg.a: | build/ppc
+	cmake -S third_party/libjpeg-turbo -B $(LJT) -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/toolchain/ppc-darwin9.cmake \
+	  -DENABLE_SHARED=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DCMAKE_BUILD_TYPE=Release >/dev/null
+	cmake --build $(LJT) -j8 >/dev/null
+
+build/ppc/jpegbench: bench/jpegbench.c $(LJT)/libturbojpeg.a | build/ppc
+	$(PPC_CC) $(PPC_CFLAGS) -Ithird_party/libjpeg-turbo/src -o $@ $< $(LJT)/libturbojpeg.a -framework ApplicationServices
 
 build/ppc/rectbench: bench/rectbench.c | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework OpenGL -framework ApplicationServices
@@ -66,10 +74,13 @@ build/host/aa.o: host/aa.c host/aa.h | build/host
 build/host/capture.o: host/capture.m host/capture.h host/aa.h | build/host
 	$(HOST_CC) -fobjc-arc -O2 -Wall -Iproto -c -o $@ $<
 
-build/host/G4Bridge.app: host/host.c host/capture.h host/aa.h proto/bridge_proto.h host/bundle/Info.plist build/host/lz4.o build/host/capture.o build/host/aa.o bench/data/code.argb bench/data/photo.argb | build/host
+build/host/jpeg.o: host/jpeg.m host/jpeg.h | build/host
+	$(HOST_CC) -fobjc-arc -O2 -Wall -c -o $@ $<
+
+build/host/G4Bridge.app: host/host.c host/capture.h host/aa.h host/jpeg.h proto/bridge_proto.h host/bundle/Info.plist build/host/lz4.o build/host/capture.o build/host/aa.o build/host/jpeg.o bench/data/code.argb bench/data/photo.argb | build/host
 	rm -rf $@ && mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	cp host/bundle/Info.plist $@/Contents/
-	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o build/host/aa.o \
+	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o build/host/aa.o build/host/jpeg.o -framework ImageIO \
 	  -framework ApplicationServices -framework CoreText -framework AppKit -framework ScreenCaptureKit \
 	  -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Foundation
 	cp bench/data/code.argb bench/data/photo.argb $@/Contents/Resources/

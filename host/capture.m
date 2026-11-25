@@ -267,7 +267,7 @@ double capture_process_ms(void) {            /* average pipeline time since the 
 static SCStream *stream;
 static CaptureOutput *output;
 
-int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa) {
+int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa, int show_cursor) {
     cap_w = w; cap_h = h; out_w = ow; out_h = oh;
     aa_cfg = *aa;
     latest = calloc((size_t)ow * oh, 2);
@@ -296,7 +296,7 @@ int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, co
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, fps * 2);   /* exactly 1/fps drops frames that arrive a hair early */
     cfg.queueDepth = 5;                                 /* one buffer is kept for re-rendering */
-    cfg.showsCursor = NO;                               /* the iMac draws its own cursor */
+    cfg.showsCursor = show_cursor ? YES : NO;           /* off when the iMac drives input (it draws its own) */
     cfg.colorSpaceName = kCGColorSpaceSRGB;
     output = [[CaptureOutput alloc] init];
     stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];

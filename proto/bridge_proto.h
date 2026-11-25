@@ -45,7 +45,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      5         /* 5: rolling PKT_VERIFY (4: input events; 3: scaled tiles, copies, feedback) */
+#define BRIDGE_VERSION      6         /* 6: PKT_VIDEO; 5: rolling PKT_VERIFY; 4: input; 3: scaled tiles, copies, feedback */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -65,7 +65,7 @@
 #define MAX_DATAGRAM 8872
 
 enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6,
-       PKT_VERIFY = 7 };
+       PKT_VERIFY = 7, PKT_VIDEO = 8 };
 /* PKT_VERIFY (client -> host, every frame): PktHdr (frame = the frame just applied,
    n_chunks = count) + count VerifyEntry: the FNV-1a checksum of one 64x64 tile slot and its
    scale, for the tiles with idx % VERIFY_EVERY == frame % VERIFY_EVERY. So every tile is
@@ -128,6 +128,22 @@ typedef struct {
 typedef struct {
     uint32_t input_seq;          /* newest InputEvent.seq whose effect is in this frame (0 = none) */
 } FrameEnd;
+
+/* PKT_VIDEO: a region that keeps moving (a playing video) is sent as one downscaled JPEG per
+   frame instead of tiles; the iMac decodes it and the GPU scales it up over the rectangle.
+   PktHdr (n_chunks = 1) + VideoHdr + len bytes of the JPEG starting at offset. Tiles under
+   the rectangle aren't sent while it's active; when it stops, the last picture stays on
+   screen until the host re-sends those tiles sharp. */
+typedef struct {
+    uint16_t x, y, w, h;         /* screen rectangle (tile-aligned, clipped to the screen) */
+    uint16_t jw, jh;             /* JPEG size (the rectangle downscaled) */
+    uint32_t total_len;          /* JPEG bytes in all */
+    uint32_t offset;             /* where this slice starts */
+    uint16_t len;                /* bytes following this header */
+} VideoHdr;                      /* 22 bytes */
+#define VIDEO_MAX_BYTES (512 * 1024)
+#define VIDEO_MAX_W FB_W
+#define VIDEO_MAX_H FB_H
 
 typedef struct {
     uint32_t seq;                /* increasing from 1 */
