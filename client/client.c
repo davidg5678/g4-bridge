@@ -79,7 +79,7 @@ static int queue[NBUFS], qn;                         /* finished copies, oldest 
 static double qtime[NBUFS];                          /* when each was finished */
 static int jitter_buffer = 1;
 static int decoder_prio = 0;                         /* precedence; 100 = real-time (--decoder-prio rt) */
-static int display_rt = 1;
+static int display_rt = 0;                           /* --display-rt makes the display thread real-time */
 static double decoder_comp_us = 5000;                /* decoder's declared real-time budget per frame period */
 /* Memory-bus courtesy: while the GPU fetches tile textures over AGP for a draw, the decoder
    holds off its memcpy-heavy work (copies, buffer sync, tile decode), so the draw finishes
