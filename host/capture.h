@@ -36,6 +36,12 @@ void test_window_open(uint32_t display_id, int take_focus);
    prints why (e.g. Screen Recording not allowed). show_cursor draws this Mac's pointer into
    the frames (when the iMac isn't the input device, that's how you see where it is). */
 int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa, int show_cursor);
+/* Restart the stream (after a sleep, or once ScreenCaptureKit stopped it); 0 on success. */
+int capture_restart(void);
+/* 1 once ScreenCaptureKit has stopped the stream with an error. */
+int capture_stopped(void);
+/* 1 while the Mac's screens are asleep (or the Mac is going to sleep). */
+int screens_asleep(void);
 
 /* System audio: call before capture_start. cb gets each captured buffer as float samples:
    left and right pointers with a stride (in floats) between consecutive samples. */

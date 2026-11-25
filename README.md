@@ -18,7 +18,7 @@ What it does today:
 | Text, UI, terminals | Native 1440×900, lossless, colour-corrected for the iMac's gamma 1.8 display, 60 fps |
 | Scrolling | Sent as copy operations plus the newly exposed rows: 60 fps, sharp |
 | Dragged windows | Sent as copy operations (like VNC's CopyRect): sharp at 60 fps |
-| Video | Detected automatically, sent as one JPEG rectangle and upscaled on the GPU: 480×300 at 60 fps or 720×450 at 30 fps, ~1–1.5 MB/s |
+| Video | Detected automatically, sent as one JPEG rectangle and upscaled on the GPU. By default sharp: up to 30 fps, sized to the video's real frame rate (a 25 fps film full-screen: ~736×460). Or 480×300 at 60 fps. ~1–1.5 MB/s |
 | Other heavy motion | Tiles downscaled to 1/2 or 1/4; the frame rate locks to an even 60/30/20 if the iMac falls behind |
 | Pointer | The Mac's pointer is drawn into the picture |
 | Sound | All of the Mac's audio (the Mac's speakers muted meanwhile), uncompressed 48 kHz stereo, played on the iMac ~90 ms behind to match the picture |
@@ -66,7 +66,7 @@ tools/run-screen.sh                 # runs until you quit
 - **Control-Option-Command-Q** on the iMac
 - **Ctrl-C** in the terminal
 
-Either side shuts down by itself a few seconds after the other stops.
+Stopping the Mac side ends the iMac side at once. If the Mac sleeps or its screens turn off (say, the lid closes on battery), the iMac dims its picture and shows an Aqua "Lost connection to the Mac" alert; the picture comes back when the Mac wakes.
 
 Arrange the new **"iMac G4 (G4Bridge)"** display in System Settings → Displays like any monitor.
 
@@ -147,8 +147,10 @@ make deploy     # rsync the iMac binaries to imac:bridge/
 - **Start / Stop Bridge:** runs `tools/run-screen.sh`, so it behaves exactly like the terminal.
 - **Send Mac Audio to the iMac** (takes effect at the next start).
 - **Video** (takes effect at the next start):
-  - Smooth: 480×300 at 60 fps (default)
-  - Sharper: 720×450 at 30 fps
+  - Sharp (default): at most 30 pictures/s, evenly; each picture as large as the iMac can decode at the
+    rate the video actually runs: ~340k pixels at 25 fps or slower (736×460 for a full screen), ~220k at
+    30 fps (592×370). A 60 fps source sends every other picture, with the whole display paced to 30.
+  - Smooth: 480×300 at 60 fps
   - Off: tiles only
 - **Open Dashboard** (starts it if needed), **Show Logs**, and **Quit** (also stops the bridge).
 - Every click and the script's output go to `build/logs/menu.log`.
@@ -157,7 +159,7 @@ make deploy     # rsync the iMac binaries to imac:bridge/
 
 ```bash
 tools/run-screen.sh [seconds]                         # without seconds: until you quit
-HOST_ARGS="--video-fps 30" tools/run-screen.sh        # host options
+HOST_ARGS="--video-fps 60" tools/run-screen.sh        # host options
 CLIENT_ARGS="--no-cache-flush" tools/run-screen.sh    # iMac client options
 ```
 
@@ -209,6 +211,9 @@ speaker. Stopping the bridge brings them back.
   too.
 - The host log and dashboard show the captured level.
 - `--no-audio` turns it off, on either side.
+- **The Mac's volume keys and slider set the iMac's own output volume** (and mute mutes it). The host follows the
+  Mac's output device volume and sends it (`PKT_VOLUME`); the iMac sets its built-in output to the same level and
+  puts its own setting back when the bridge stops. Audio itself travels at full level.
 - `--audio-delay MS` on the client (default 90) shifts sound against the picture.
 - The menu has **Send Mac Audio to the iMac**.
 
@@ -266,7 +271,10 @@ into the picture whenever `--inject` is off.
     iMac shows under 90% of frames, and back up with backoff.
   - **Pacing and flow control:** 8872-byte datagrams (six IP fragments), paced at 90 Mbit/s, with at most
     2 frames ahead of the iMac.
-  - **Shutdown:** the host exits 5 s after the iMac goes silent.
+  - **Shutdown:** the host exits 5 s after the iMac goes silent, and says goodbye (`PKT_BYE`) when it quits.
+  - **Sleep:** while the Mac's screens are asleep (NSWorkspace notifications) the host sends `PKT_PAUSE` instead of
+    frames. A pause of over 2 s in the frame loop means the Mac slept. Either way, on waking it restarts capture
+    and repaints the whole screen. ScreenCaptureKit stopping the stream also restarts it.
 - **`audiotap.m`:** the muted system-audio tap: a process tap read through a private aggregate device,
   removed on exit.
 - **`jpeg.m`:** ImageIO JPEG encoding with colour-profile segments stripped; profiled JPEGs decoded
@@ -295,9 +303,16 @@ into the picture whenever `--inject` is off.
   - The playback speed adapts within ±0.5% to the average fill, with interpolation; the two clocks differ
     slightly. No samples are dropped or repeated, since each was an audible click.
   - Running dry fades out. More than 100 ms late (a burst after a stall) catches up at once.
-- **Shutdown:** the client exits 10 s after the host goes silent. Control-Option-Command-Q quits.
+- **Lost connection:** on `PKT_PAUSE`, or after 3 s of silence, it dims the picture and shows a "Lost connection
+  to the Mac" alert drawn with Leopard's own Appearance Manager (HITheme: caution icon, system fonts, progress bar;
+  `client/alert.h`), rendered once at startup.
+- **Volume:** `PKT_VOLUME` sets the iMac's built-in output volume (per channel; Leopard has no virtual master on it),
+  restored at exit.
+- **Shutdown:** the client exits when the host says goodbye. After 3 s of silence it dims the picture and waits
+  (the Mac is probably asleep), for up to `--wait` seconds (default 3600). Control-Option-Command-Q quits.
+  `tools/run-screen.sh` starts it detached (nohup), so a dropped ssh connection doesn't end it.
 
-### Protocol (`proto/bridge_proto.h`, version 8, UDP port 47100 on the iMac / 47101 on the Mac)
+### Protocol (`proto/bridge_proto.h`, version 9, UDP port 47100 on the iMac / 47101 on the Mac)
 
 | Packet | Direction | Contents |
 | :--- | :--- | :--- |
@@ -306,6 +321,9 @@ into the picture whenever `--inject` is off.
 | `PKT_VIDEO` | Mac → iMac | slices of one JPEG for the video rectangle |
 | `PKT_AUDIO` | Mac → iMac | 48 kHz stereo 16-bit PCM, positioned by sample index |
 | `PKT_FRAME_END` | Mac → iMac | frame done; newest input seq; active video rectangle |
+| `PKT_BYE` | Mac → iMac | the host is quitting: give the screen back (sent 3 times) |
+| `PKT_PAUSE` | Mac → iMac | the Mac's screens are asleep: show the alert (twice a second) |
+| `PKT_VOLUME` | Mac → iMac | the Mac's volume and mute, for the iMac's output (on change, and every second) |
 | `PKT_FEEDBACK` | iMac → Mac | newest frame applied (flow control) |
 | `PKT_STATS` | iMac → Mac | per-second counters |
 | `PKT_VERIFY` | iMac → Mac | checksums of this frame's slice of tiles |
@@ -324,7 +342,8 @@ Host (`G4Bridge.app --args …`, or `HOST_ARGS` for the scripts):
 | `--test-window` | off | animated window on the virtual display: scrolling log, counter, text specimen |
 | `--config FILE` | – | text settings (`tools/g4bridge.conf`), re-read on change |
 | `--aa native\|gray\|subpixel`, `--ui-scale S` | native, 1 | text rendering mode |
-| `--video-fps 60\|30` | 60 | video rectangle: 480×300 at 60, or 720×450 at 30 |
+| `--video-fps 60\|30` | 30 | 30 = sharp: ≤30 pictures/s, sized to the measured frame rate; 60 = 480×300 at 60 |
+| `--video-budget PX` | 340000 | sharp mode: pixels per picture at ≤25 fps (7% fewer per fps above 25) |
 | `--video-quality Q` | 0.6 | ImageIO JPEG quality (0.6 ≈ q86) |
 | `--video-pixels N` | – | override the video picture budget |
 | `--no-video`, `--no-moves`, `--no-copy`, `--no-scale`, `--no-flow` | – | turn off a mechanism |
@@ -413,9 +432,10 @@ Client (`./client …` on the iMac, or `CLIENT_ARGS`):
 | `could not create virtual display` | Transient after rapid restarts; the host retries. |
 | Whole display at half speed | The Mac captured only ~30–40 fps (a Mac-side slowdown). Check "new captures" in the host log. |
 | Runs die when the Mac sleeps | The scripts run `caffeinate`; run without them and sleep kills the stream. |
+| Bridge ends when the lid closes | On **battery** macOS always sleeps on lid close: the iMac dims and waits, and the picture returns when you open the lid. On the **power adapter** the Mac keeps running lid-closed with the iMac as its screen: macOS counts the bridge's virtual display as an external display (verified 2026-11-25). You then need a USB or Bluetooth keyboard and mouse on the Mac. |
 | `Port 8765 is busy` | A dashboard is already running. Open http://127.0.0.1:8765. |
 | Text too thin/heavy | Adjust `display_gamma` in `tools/g4bridge.conf` while running `tools/tune.sh`. |
-| iMac stuck on a black screen | Control-Option-Command-Q, or wait 10 s after the host stops. |
+| iMac stuck on a dimmed picture | The Mac is asleep or the host died without saying goodbye. Wake the Mac, or press Control-Option-Command-Q. |
 
 ---
 
@@ -426,7 +446,7 @@ client/client.c        iMac client (Leopard, ppc)
 host/                  Mac host: host.c (frame loop), capture.m (virtual display + capture),
                        aa.c (colour/text pipeline), jpeg.m (video encoding), menubar.m (menu app),
                        bundle/ (Info.plists)
-proto/bridge_proto.h   wire protocol (v8)
+proto/bridge_proto.h   wire protocol (v9)
 tools/                 run-screen.sh, run-m1.sh, tune.sh, g4bridge.conf, dashboard.py/.html,
                        make-signing-cert.sh, network scripts
 bench/                 iMac and Mac benchmarks, RESULTS.md, data/ (generated frames)

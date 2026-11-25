@@ -36,9 +36,9 @@ build/ppc/netbench: bench/netbench.c bench/common.h | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $<
 
 # ---- Milestone 1: client (iMac) and host (Mac) ----
-build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o build/ljt/libturbojpeg.a | build/ppc
+build/ppc/client: client/client.c client/alert.h proto/bridge_proto.h build/ppc/lz4.o build/ljt/libturbojpeg.a | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -Iproto -Ithird_party/libjpeg-turbo/src -Ibuild/ljt -o $@ $< build/ppc/lz4.o build/ljt/libturbojpeg.a \
-	  -framework OpenGL -framework ApplicationServices -framework AudioToolbox -framework AudioUnit -framework CoreServices
+	  -framework OpenGL -framework ApplicationServices -framework AudioToolbox -framework AudioUnit -framework CoreServices -framework Carbon -framework CoreAudio
 
 # libjpeg-turbo for the iMac (AltiVec SIMD), built with CMake: third_party/libjpeg-turbo
 LJT := build/ljt
@@ -87,7 +87,7 @@ build/host/jpeg.o: host/jpeg.m host/jpeg.h | build/host
 build/host/G4Bridge.app: host/host.c host/capture.h host/aa.h host/jpeg.h host/audiotap.h proto/bridge_proto.h host/bundle/Info.plist build/host/lz4.o build/host/capture.o build/host/aa.o build/host/jpeg.o build/host/audiotap.o bench/data/code.argb bench/data/photo.argb | build/host
 	rm -rf $@ && mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	cp host/bundle/Info.plist $@/Contents/
-	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o build/host/aa.o build/host/jpeg.o build/host/audiotap.o -framework ImageIO -framework CoreAudio -framework AudioToolbox \
+	$(HOST_CC) $(HOST_CFLAGS) -Iproto -Ithird_party/lz4 -Ihost -o $@/Contents/MacOS/G4Bridge $< build/host/lz4.o build/host/capture.o build/host/aa.o build/host/jpeg.o build/host/audiotap.o -framework ImageIO -framework Accelerate -framework CoreAudio -framework AudioToolbox \
 	  -framework ApplicationServices -framework CoreText -framework AppKit -framework ScreenCaptureKit \
 	  -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Foundation
 	cp bench/data/code.argb bench/data/photo.argb $@/Contents/Resources/

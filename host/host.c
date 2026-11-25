@@ -1,7 +1,7 @@
 /* Mac host for the iMac G4 display bridge (README.md has the full picture and all options).
  *
  *   G4Bridge [--source screen|demo] [--test-window] [--demo ui|static|video|input|drag|dragvideo]
- *            [--video-fps 60|30] [--cadence auto|1|2|3] [--config FILE] [--seconds N] ...
+ *            [--video-fps 30|60] [--video-budget PX] [--cadence auto|1|2|3] [--config FILE] [--seconds N] ...
  *
  * --source screen creates a 1440x900 virtual display and captures only it (capture.m); the
  * colour pipeline (aa.c) converts each frame to RGB565 for the iMac's gamma 1.8 display.
@@ -33,8 +33,10 @@
 #include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <ApplicationServices/ApplicationServices.h>
+#include <Accelerate/Accelerate.h>
 #include <CoreText/CoreText.h>
 #include <pthread.h>
+#include <signal.h>
 #include "capture.h"
 #include "bridge_proto.h"
 #include "lz4.h"
@@ -535,7 +537,16 @@ static void send_copies(const CopyOp *ops, int n) {
 
 /* ---------------- video rectangle (PKT_VIDEO) ---------------- */
 #define VSCALE 7                        /* model scale of tiles the video covers (host only) */
-static int use_video = 1, video_fps = 60, video_pixels = 0, video_debug = 0;   /* --video-pixels: picture budget override */
+static int use_video = 1, video_fps = 0, video_pixels = 0, video_debug = 0;    /* video_fps 0 = sharp (default), 60 = smooth; --video-pixels: fixed picture size */
+/* Sharp mode (default): at most 30 pictures/s, evenly (a 60 fps source sends every other
+   picture), each as large as the iMac can take at the rate the video really runs. Measured with
+   the demo video on the iMac (2026-11-25), clean = no display overruns, even holds:
+     25 pictures/s: 736x460 (340k px) clean; 794x496 (394k) overran (16 ms decodes)
+     30 pictures/s: 592x370 (220k px) clean; 676x422 (285k) overran ~20 refreshes/s
+   So the budget is --video-budget (pixels at 25 fps or slower) shrinking 7% per fps above 25. */
+static double video_px25 = 340000, video_src_fps = 30;  /* budget at <= 25 fps; measured picture rate */
+static uint32_t vst_changes, vsrc_changes;      /* frames/s in which the video picture changed: this second, last second */
+static double last_video_us;
 static double video_quality = 0.6;      /* ImageIO scale: 0.6 is about JPEG quality 86 (decode time barely depends on it) */
 static struct { int active, x0, y0, x1, y1;          /* detected region, in tiles (inclusive) */
                 int px, py, pw, ph; } vr;              /* pixel-exact rectangle inside it */
@@ -722,22 +733,29 @@ static int send_video(void) {
     static uint8_t pkt[MAX_DATAGRAM];
     int x = vr.px, y = vr.py, w = vr.pw, h = vr.ph;
     if (w < 8 || h < 8) return 0;
-    int budget = video_pixels > 0 ? video_pixels : video_fps >= 60 ? 150000 : 330000, d = 1;
-    while ((w / d) * (h / d) > budget) d++;
-    int jw = w / d, jh = h / d, n2 = d * d;
-    for (int oy = 0; oy < jh; oy++)
-        for (int ox = 0; ox < jw; ox++) {
-            int r = 0, g = 0, b = 0;
-            for (int yy = 0; yy < d; yy++) {
-                const uint16_t *row = cur + (y + oy * d + yy) * FB_W + x + ox * d;
-                for (int xx = 0; xx < d; xx++) {
-                    uint16_t v = ntohs(row[xx]);
-                    r += ((v >> 11) * 527 + 23) >> 6; g += (((v >> 5) & 63) * 259 + 33) >> 6; b += ((v & 31) * 527 + 23) >> 6;
-                }
-            }
-            uint8_t *o = xrgb + (oy * jw + ox) * 4;
-            o[0] = 255; o[1] = (uint8_t)(r / n2); o[2] = (uint8_t)(g / n2); o[3] = (uint8_t)(b / n2);
+    static uint8_t full[FB_W * FB_H * 4];
+    double budget = video_pixels > 0 ? video_pixels : video_fps >= 60 ? 150000
+                  : video_px25 * (video_src_fps <= 26 ? 1 : 1 - 0.07 * (video_src_fps - 25));   /* 25/26 jitter = 25 */
+    double s = (double)w * h > budget ? sqrt(budget / ((double)w * h)) : 1;   /* any ratio, aspect kept */
+    int jw = s < 1 ? ((int)(w * s) & ~1) : w, jh = s < 1 ? ((int)(h * s) & ~1) : h;
+    if (jw < 8) jw = 8; if (jh < 8) jh = 8;
+    static int lw, lh, ljw, ljh;                      /* keep the size while the plan drifts < 8% */
+    if (w == lw && h == lh && fabs((double)jw * jh / ((double)ljw * ljh) - 1) < 0.08) { jw = ljw; jh = ljh; }
+    lw = w; lh = h; ljw = jw; ljh = jh;
+    uint8_t *src = jw == w && jh == h ? xrgb : full;
+    for (int oy = 0; oy < h; oy++) {                  /* RGB565 -> X,R,G,B bytes */
+        const uint16_t *row = cur + (y + oy) * FB_W + x; uint8_t *o = src + (size_t)oy * w * 4;
+        for (int ox = 0; ox < w; ox++, o += 4) {
+            uint16_t v = ntohs(row[ox]);
+            o[0] = 255; o[1] = (uint8_t)(((v >> 11) * 527 + 23) >> 6); o[2] = (uint8_t)((((v >> 5) & 63) * 259 + 33) >> 6);
+            o[3] = (uint8_t)(((v & 31) * 527 + 23) >> 6);
         }
+    }
+    if (src == full) {                                /* Lanczos downscale (vImage) */
+        vImage_Buffer in = { full, (vImagePixelCount)h, (vImagePixelCount)w, (size_t)w * 4 };
+        vImage_Buffer out = { xrgb, (vImagePixelCount)jh, (vImagePixelCount)jw, (size_t)jw * 4 };
+        if (vImageScale_ARGB8888(&in, &out, NULL, kvImageNoFlags) != kvImageNoError) return 0;
+    }
     int n = jpeg_encode_xrgb(xrgb, jw, jh, jw * 4, video_quality, jbuf, sizeof jbuf);
     if (!n) return 0;
     flush_dgram();
@@ -819,6 +837,15 @@ static ClientStats prev_cs; static int have_cs;
 static volatile int client_presented = -1;   /* new frames the iMac showed in its last second */
 
 static double last_client_us;           /* when anything last arrived from the iMac */
+static volatile int quit_req;           /* SIGINT/SIGTERM: finish the frame, say goodbye, exit */
+static int repaint_all;                 /* send every tile next frame (after a sleep) */
+static void on_quit_signal(int s) { (void)s; quit_req = 1; }
+/* Tell the iMac we're quitting, so it gives its screen back at once (silence alone now
+   means "the Mac is asleep, wait"). Three times: it's one small UDP datagram. */
+static void send_bye(void) {
+    PktHdr ph = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_BYE, htonl(cur_frame), 0, 0 };
+    for (int k = 0; k < 3; k++) { sendto(sock, &ph, sizeof ph, 0, (struct sockaddr *)&dest, sizeof dest); usleep(2000); }
+}
 static void poll_client(void) {
     uint8_t in[4096]; ssize_t r;
     while ((r = recv(sock, in, sizeof in, 0)) >= (ssize_t)sizeof(PktHdr)) {
@@ -1032,7 +1059,7 @@ static void audio_send(const float *l, const float *r, int stride, int frames) {
         memcpy(pkt, &ph, sizeof ph); memcpy(pkt + sizeof ph, &ah, sizeof ah);
         int16_t *o = (int16_t *)(pkt + sizeof ph + sizeof ah);
         float peak = 0; double ss = 0;
-        for (int k = 0; k < n; k++) {
+        for (int k = 0; k < n; k++) {               /* full level: the iMac applies the Mac's volume (PKT_VOLUME) */
             float a = l[k * stride], b = r[k * stride];
             float pa = fabsf(a) > fabsf(b) ? fabsf(a) : fabsf(b); if (pa > peak) peak = pa;
             ss += (double)a * a + (double)b * b;
@@ -1076,6 +1103,55 @@ static void *frame_loop(void *arg) {
     int over_s = 0, good_s = 0, hold_s = 5; double last_down = 0;   /* auto cadence */
 
     for (cur_frame = 1; ; cur_frame++) {
+        if (quit_req) { printf("quit requested\n"); break; }
+        /* Resuming from sleep: no iteration takes over ~0.4 s, so a longer gap means this
+           process was frozen (the Mac slept, e.g. the lid closed on battery). The iMac has
+           been waiting with a dimmed picture: don't take its silence for a quit, restart
+           capture (it may not survive sleep) and repaint everything. */
+        {   static double last_iter; double tn = now_us();
+            if (last_iter > 0 && tn - last_iter > 2e6) {
+                printf("resumed after %.1f s (the Mac was asleep?): restarting capture, full repaint\n", (tn - last_iter) / 1e6);
+                last_client_us = tn; repaint_all = 1;
+                if (screen_source) capture_restart();
+            } else if (screen_source && capture_stopped()) {
+                static double last_try;
+                if (tn - last_try > 2e6) { last_try = tn; printf("capture had stopped: restarting it\n"); if (!capture_restart()) repaint_all = 1; }
+            }
+            last_iter = tn; }
+        {   /* The Mac's volume keys: tell the iMac (it sets its own output volume) on a change
+               and once a second, in case a datagram was lost. */
+            static int last_seq = -2; static double last_vol_us; float vs; int vm;
+            int seq = audio_on && !audio_tone ? audiotap_volume(&vs, &vm) : -1;
+            double tn = now_us();
+            if (seq >= 0 && (seq != last_seq || tn - last_vol_us > 1e6)) {
+                struct { PktHdr h; VolumeMsg v; } __attribute__((packed)) m = {
+                    { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_VOLUME, htonl(cur_frame), 0, 0 },
+                    { htons((uint16_t)lrintf(vs * 10000)), (uint8_t)vm, 0 } };
+                sendto(sock, &m, sizeof m, 0, (struct sockaddr *)&dest, sizeof dest);
+                last_seq = seq; last_vol_us = tn;
+            }
+        }
+        {   /* The Mac's screens are asleep: capture has nothing. Tell the iMac (it shows its
+               "lost connection" alert) instead of sending empty frames, and on waking restart
+               capture and repaint everything. */
+            static int was_asleep; static double last_pause;
+            if (screen_source && screens_asleep()) {
+                double tn = now_us();
+                if (!was_asleep) printf("the Mac's screens are asleep: telling the iMac\n");
+                was_asleep = 1;
+                if (tn - last_pause > 500000) {
+                    PktHdr ph = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_PAUSE, htonl(cur_frame), 0, 0 };
+                    sendto(sock, &ph, sizeof ph, 0, (struct sockaddr *)&dest, sizeof dest); last_pause = tn;
+                }
+                poll_client(); usleep(100000);
+                if (last_client_us > 0 && tn - last_client_us > 5e6) { printf("iMac client stopped responding: exiting\n"); break; }
+                cur_frame--; continue;           /* no frame this time round */
+            }
+            if (was_asleep) {
+                was_asleep = 0; printf("the Mac's screens are awake: restarting capture, full repaint\n");
+                repaint_all = 1; capture_restart();
+            }
+        }
         int pacing = cadence > 1 && motion_age < 30;
         /* 1. pacing. Screen: one frame per captured frame (a separate clock resampled the
            capture: some frames sent twice, some skipped = scroll judder); after 100 ms without
@@ -1177,7 +1253,8 @@ static void *frame_loop(void *arg) {
 
         /* 4. what to send */
         if (use_video) video_detect();
-        for (int i = 0; i < N_TILES; i++) dirty[i] = (uint8_t)tile_differs(cur, shown, i);
+        for (int i = 0; i < N_TILES; i++) dirty[i] = (uint8_t)(repaint_all || tile_differs(cur, shown, i));
+        repaint_all = 0;
         dgram_seq = 0; begin_dgram();
         send_copies(ops, nops);
         st.ops += nops;
@@ -1185,13 +1262,20 @@ static void *frame_loop(void *arg) {
         if (vr.active) {                                /* the moving region as one JPEG */
             int any = 0;
             for (int i = 0; i < N_TILES; i++) if (video_overlap(i) && tile_differs(cur, prev_sent_video, i)) { any = 1; break; }
-            if (any) { bytes += send_video(); memcpy(prev_sent_video, cur, FB_W * FB_H * 2); }
+            if (any) vst_changes++;
+            /* Sharp mode: no more than 30 pictures/s, evenly: a picture waits until 1/30 s
+               (less a 4 ms margin) after the last; the tiles under it keep showing the last one. */
+            if (any && video_fps < 60 && t_frame - last_video_us < 1e6 / 30 - 4000) any = 0;   /* frame start times */
+            if (any) { bytes += send_video(); memcpy(prev_sent_video, cur, FB_W * FB_H * 2); last_video_us = t_frame; }
+            /* A source faster than 30 fps: pace every frame to an even 30 (as with --cadence 2), so
+               the iMac isn't asked to show 60 frames/s around 30 pictures. Slower sources are left
+               on their own clock: a 30 fps grid would hold a 25 fps picture 2,2,2,2,4 refreshes. */
+            if (video_fps < 60 && vsrc_changes > 34 && !cadence_fixed && cadence < 2) cadence = 2;
             for (int i = 0; i < N_TILES; i++) {
                 int ov = video_overlap(i);
                 if (ov == 2) { if (any) model_update(i, VSCALE); dirty[i] = 0; }
                 else if (ov == 1) dirty[i] = (uint8_t)(tile_scale_m[i] || tile_differs_outside(cur, shown, i));
             }
-            if (video_fps <= 30 && !cadence_fixed && cadence < 2) cadence = 2;
         }
         int sent_trickle = 0;
         /* Motion tiles are downscaled only when sending them sharp wouldn't fit the frame's
@@ -1286,9 +1370,22 @@ static void *frame_loop(void *arg) {
                        ast_peak == 0 ? " (silence)" : "");
             }
             ast_packets = ast_frames = 0; ast_peak = 0; ast_sumsq = 0;
-            if (vst_frames) printf("      video: %u frames/s, %ux%u sent as %ux%u JPEG, %.1f KB/frame\n",
-                                   vst_frames, vst_w, vst_h, vst_jw, vst_jh, vst_bytes / 1024.0 / vst_frames);
-            vst_frames = vst_bytes = 0;
+            static int video_whole_second;              /* video was on for all of this second */
+            static uint32_t last_rate;                  /* pictures sent in the previous whole second */
+            if (vst_frames) {                           /* the picture rate the size is planned for */
+                /* The higher of the last two whole seconds (a one-second hitch mustn't grow the
+                   pictures), 27 and up counted as 30, kept within 20..30. */
+                if (video_whole_second) {
+                    uint32_t r = vst_frames > last_rate ? vst_frames : last_rate;
+                    last_rate = vst_frames;
+                    video_src_fps = r >= 27 ? 30 : r < 20 ? 20 : r;
+                }
+                printf("      video: %u frames/s (source changed %u/s), %ux%u sent as %ux%u JPEG, %.1f KB/frame\n",
+                       vst_frames, vst_changes, vst_w, vst_h, vst_jw, vst_jh, vst_bytes / 1024.0 / vst_frames);
+            } else { video_src_fps = 30; last_rate = 0; }   /* no video: plan the next for 30 */
+            video_whole_second = vr.active;
+            vsrc_changes = vr.active ? vst_changes : 0;
+            vst_frames = vst_bytes = vst_changes = 0;
             if (screen_source) printf("      pipeline %.1f ms/frame | captures bunched %u gapped %u | sends bunched %u gapped %u\n",
                                       capture_process_ms(), cap_bunched, cap_gapped, send_bunched, send_gapped);
             cap_bunched = cap_gapped = send_bunched = send_gapped = 0;
@@ -1306,12 +1403,14 @@ static void *frame_loop(void *arg) {
            so no windows are stranded on a screen nobody sees. */
         if (last_client_us > 0 && t - last_client_us > 5e6) { printf("iMac client stopped responding: exiting\n"); break; }
     }
+    send_bye();
     printf("host done: %u frames\n", cur_frame);
     exit(0);
     return NULL;
 }
 
 int main(int argc, char **argv) {
+    signal(SIGINT, on_quit_signal); signal(SIGTERM, on_quit_signal);   /* exit via the frame loop: goodbye to the iMac */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--no-flow")) { use_flow = 0; continue; }
@@ -1325,7 +1424,8 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--no-audio")) { audio_on = 0; continue; }
         if (!strcmp(a, "--audio-tone")) { audio_tone = 1; continue; }
         if (!strcmp(a, "--video-debug")) { video_debug = 1; continue; }
-        if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 30 : 60; i++; continue; }
+        if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 0 : 60; i++; continue; }
+        if (!strcmp(a, "--video-budget") && v) { video_px25 = atof(v); i++; continue; }
         if (!strcmp(a, "--video-quality") && v) { video_quality = atof(v); i++; continue; }
         if (!strcmp(a, "--video-pixels") && v) { video_pixels = atoi(v); i++; continue; }
         if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }

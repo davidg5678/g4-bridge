@@ -9,7 +9,7 @@ Read in this order:
 
 ## What exists
 An Early 2003 17″ iMac G4 (Leopard 10.5.9) works as a second display for an Apple Silicon MacBook, over
-a direct Ethernet cable. Protocol **v8**; everything is on `main`, pushed to the private GitHub remote
+a direct Ethernet cable. Protocol **v9**; everything is on `main`, pushed to the private GitHub remote
 `origin`.
 
 | Area | State |
@@ -17,11 +17,11 @@ a direct Ethernet cable. Protocol **v8**; everything is on `main`, pushed to the
 | Text/UI | Native 1440×900, lossless RGB565, re-encoded for the iMac's measured display gamma 1.8 |
 | Scrolling | Vertical copy ops + exposed rows; 60 fps |
 | Moved windows | 2D copy ops (pointer deltas, last vector, small search; exact matches only) |
-| Video | Detected region → one JPEG per frame (ImageIO on the Mac, libjpeg-turbo/AltiVec on the iMac), GPU-scaled. 480×300 at 60 fps by default, or 720×450 at 30 |
+| Video | Detected region → one JPEG per picture (vImage Lanczos downscale + ImageIO on the Mac, libjpeg-turbo/AltiVec on the iMac), GPU-scaled. Default "sharp": ≤30 pictures/s, sized to the measured frame rate (25 fps full screen ≈ 736×460, 30 fps ≈ 592×370). `--video-fps 60` = old 480×300 at 60 |
 | Heavy motion | 1/2 and 1/4 tiles; even 60/30/20 fps cadence when the iMac falls behind |
 | Sound | All Mac audio through a **muted** Core Audio process tap (MacBook speakers silent while bridging), 48 kHz PCM, iMac real-time Audio Unit, ~90 ms buffer, smooth ±0.5% drift correction |
 | Correctness | Rolling drift check (PKT_VERIFY), 0 mismatches in every run so far |
-| Lifecycle | Either side exits a few seconds after the other stops; host retries a transient "no route" |
+| Lifecycle | Host quits → `PKT_BYE` → iMac quits at once. Mac sleep → iMac dims and waits; host detects the gap, restarts capture, repaints. iMac client runs detached (nohup). Host retries a transient "no route" |
 | Tools | Menu-bar app (`G4BridgeMenu.app`), `tools/run-screen.sh`, live dashboard (`tools/dashboard.py`, 127.0.0.1:8765) |
 
 **Confirmed by the user on screen:**

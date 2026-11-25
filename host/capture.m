@@ -35,9 +35,23 @@
 
 static CGVirtualDisplay *vdisplay;
 
+/* The Mac's screens sleeping (lid closed on battery, before or instead of system sleep):
+   capture delivers nothing then, so the host tells the iMac to show its alert. */
+static volatile int screens_asleep_flag;
+int screens_asleep(void) { return screens_asleep_flag; }
+
 void app_init(void) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSNotificationCenter *wc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wc addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; screens_asleep_flag = 1; printf("the Mac's screens went to sleep\n"); fflush(stdout); }];
+    [wc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; screens_asleep_flag = 0; printf("the Mac's screens woke\n"); fflush(stdout); }];
+    [wc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; screens_asleep_flag = 1; printf("the Mac is going to sleep\n"); fflush(stdout); }];
+    [wc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n; printf("the Mac woke\n"); fflush(stdout); }];
 }
 
 static int backing_w, backing_h;
@@ -286,9 +300,11 @@ static void handle_audio(CMSampleBufferRef sb) {
     last_pb = pb;
     process_buffer(pb);
 }
+static volatile int capture_stopped_flag;
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
     fprintf(stderr, "capture stopped: %s\n", error.localizedDescription.UTF8String);
+    capture_stopped_flag = 1;
 }
 @end
 
@@ -354,6 +370,26 @@ int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, co
     }
     return 0;
 }
+
+/* After a sleep, or when ScreenCaptureKit stopped the stream: stop it (if it still runs) and
+   start it again on the same display and settings. Returns 0 when capture runs again. */
+int capture_restart(void) {
+    if (!stream) return -1;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [stream stopCaptureWithCompletionHandler:^(NSError *e) { (void)e; dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    __block NSString *startErr = nil;
+    dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+    [stream startCaptureWithCompletionHandler:^(NSError *e) {
+        if (e) startErr = [e.localizedDescription copy];
+        dispatch_semaphore_signal(sem2);
+    }];
+    dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    if (startErr) { fprintf(stderr, "capture restart failed: %s\n", startErr.UTF8String); return -1; }
+    capture_stopped_flag = 0;
+    return 0;
+}
+int capture_stopped(void) { return capture_stopped_flag; }
 
 int capture_has_new(uint64_t seen) {
     pthread_mutex_lock(&frame_lock);

@@ -13,6 +13,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <signal.h>
 #include <unistd.h>
+#include <math.h>
 #include "audiotap.h"
 
 static AudioObjectID tap_id = kAudioObjectUnknown, agg_id = kAudioObjectUnknown;
@@ -29,11 +30,55 @@ void audiotap_stop(void) {
     }
     if (tap_id != kAudioObjectUnknown) { AudioHardwareDestroyProcessTap(tap_id); tap_id = kAudioObjectUnknown; }
 }
-static void on_term(int s) { audiotap_stop(); signal(s, SIG_DFL); raise(s); }
 
 static OSStatus get_prop(AudioObjectID obj, AudioObjectPropertySelector sel, UInt32 qsize, const void *q, UInt32 size, void *out) {
     AudioObjectPropertyAddress a = { sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     return AudioObjectGetPropertyData(obj, &a, qsize, q, &size, out);
+}
+
+/* ---- the Mac's volume keys -> the iMac ----
+   The tap hears every app before the output device's volume is applied, and mutes the
+   speakers itself, so the volume keys would do nothing. Follow the default output device's
+   volume (the slider and keys move it) and mute, as a gain the host applies before sending.
+   Read on the HAL's notification thread, used by the audio thread. */
+static volatile float vol_gain = 1, vol_scalar = 1;
+static volatile int vol_mute, vol_seq;
+static AudioObjectID vol_dev = kAudioObjectUnknown;
+static void vol_update(void) {
+    Float32 s = 1; UInt32 mute = 0, sz = sizeof s;
+    AudioObjectPropertyAddress va = { kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain };
+    if (AudioObjectGetPropertyData(vol_dev, &va, 0, NULL, &sz, &s)) s = 1;
+    AudioObjectPropertyAddress ma = { kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain };
+    sz = sizeof mute; if (AudioObjectGetPropertyData(vol_dev, &ma, 0, NULL, &sz, &mute)) mute = 0;
+    /* The slider is a perceptual scalar: map it to decibels as the device would (channel 1). */
+    Float32 db = s; float g;
+    AudioObjectPropertyAddress ca = { kAudioDevicePropertyVolumeScalarToDecibels, kAudioDevicePropertyScopeOutput, 1 };
+    sz = sizeof db;
+    if (s <= 0) g = 0;
+    else if (!AudioObjectGetPropertyData(vol_dev, &ca, 0, NULL, &sz, &db)) {
+        Float32 top = 1; sz = sizeof top;              /* converted in place: dB at full volume */
+        if (AudioObjectGetPropertyData(vol_dev, &ca, 0, NULL, &sz, &top)) top = 0;
+        g = powf(10.0f, (db - top) / 20.0f);
+    } else g = s * s * s;                                  /* no dB curve: a rough perceptual one */
+    vol_gain = mute ? 0 : g; vol_scalar = s; vol_mute = mute != 0; vol_seq++;
+    fprintf(stderr, "volume: Mac at %.0f%%%s -> gain %.1f dB\n", s * 100, mute ? " (muted)" : "",
+            vol_gain > 0 ? 20 * log10f(vol_gain) : -120.0f);
+}
+static void vol_watch(void) {
+    AudioObjectPropertyAddress d = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 sz = sizeof vol_dev; AudioObjectGetPropertyData(kAudioObjectSystemObject, &d, 0, NULL, &sz, &vol_dev);
+    dispatch_queue_t q = dispatch_queue_create("g4bridge.volume", DISPATCH_QUEUE_SERIAL);
+    AudioObjectPropertyListenerBlock changed = ^(UInt32 n, const AudioObjectPropertyAddress *a) { (void)n; (void)a; vol_update(); };
+    AudioObjectPropertyAddress va = { kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain };
+    AudioObjectPropertyAddress ma = { kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain };
+    AudioObjectAddPropertyListenerBlock(vol_dev, &va, q, changed);
+    AudioObjectAddPropertyListenerBlock(vol_dev, &ma, q, changed);
+    vol_update();
+}
+float audiotap_gain(void) { return vol_gain; }
+int audiotap_volume(float *scalar, int *mute) {
+    if (vol_dev == kAudioObjectUnknown) return -1;
+    *scalar = vol_scalar; *mute = vol_mute; return vol_seq;
 }
 
 /* The process-tap permission ("System Audio Recording Only", TCC service kTCCServiceAudioCapture)
@@ -82,7 +127,8 @@ int audiotap_start(audiotap_fn cb, int *rate_out) {
         desc.muteBehavior = CATapMuted;                        /* the Mac's speakers go quiet */
         OSStatus e = AudioHardwareCreateProcessTap(desc, &tap_id);
         if (e || tap_id == kAudioObjectUnknown) { fprintf(stderr, "audio tap unavailable (%d)\n", (int)e); tap_id = kAudioObjectUnknown; return -1; }
-        atexit(audiotap_stop); signal(SIGTERM, on_term); signal(SIGINT, on_term);
+        atexit(audiotap_stop);   /* the host exits through exit() on SIGINT/SIGTERM too (after its goodbye) */
+        vol_watch();
 
         CFStringRef tap_uid = NULL;
         get_prop(tap_id, kAudioTapPropertyUID, 0, NULL, sizeof tap_uid, &tap_uid);

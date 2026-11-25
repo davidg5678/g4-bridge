@@ -45,7 +45,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      8         /* 8: PKT_AUDIO; 7: 2D copies (dx); 6: PKT_VIDEO; 5: rolling verify; 4: input; 3: copies */
+#define BRIDGE_VERSION      9         /* 9: PKT_BYE; 8: PKT_AUDIO; 7: 2D copies (dx); 6: PKT_VIDEO; 5: rolling verify; 4: input; 3: copies */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -65,7 +65,21 @@
 #define MAX_DATAGRAM 8872
 
 enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6,
-       PKT_VERIFY = 7, PKT_VIDEO = 8, PKT_AUDIO = 9 };
+       PKT_VERIFY = 7, PKT_VIDEO = 8, PKT_AUDIO = 9, PKT_BYE = 10, PKT_VOLUME = 11, PKT_PAUSE = 12 };
+/* PKT_PAUSE (host -> client, PktHdr only, twice a second): the Mac is awake but its screens
+   are asleep (lid closed on battery), so no frames come. The client shows its alert, as for
+   silence, until the next PKT_FRAME_END. */
+/* PKT_VOLUME (host -> client, PktHdr + VolumeMsg, on every change and once a second): the Mac's
+   output volume and mute, so its volume keys set the iMac's own output volume. The client puts
+   the iMac's volume back when it quits. */
+typedef struct __attribute__((packed)) {
+    uint16_t volume;     /* 0..10000 = the Mac's volume slider, 0..100% */
+    uint8_t  mute;
+    uint8_t  pad;
+} VolumeMsg;
+/* PKT_BYE (host -> client, PktHdr only, sent 3 times): the host is quitting, give the screen
+   back. Silence alone no longer means that: the Mac may be asleep (lid closed on battery), so
+   the client dims the picture and waits for it to come back. */
 /* PKT_VERIFY (client -> host, every frame): PktHdr (frame = the frame just applied,
    n_chunks = count) + count VerifyEntry: the FNV-1a checksum of one 64x64 tile slot and its
    scale, for the tiles with idx % VERIFY_EVERY == frame % VERIFY_EVERY. So every tile is

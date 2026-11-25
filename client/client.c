@@ -1,6 +1,6 @@
 /* iMac G4 display-bridge client.
  *
- *   client [--input] [--no-jitter-buffer] [--seconds N] [--snapshot SECS PATH] [--snapshots N]
+ *   client [--input] [--no-jitter-buffer] [--seconds N] [--wait SECS] [--snapshot SECS PATH] [--snapshots N]
  *          [--decoder-prio rt|N] [--display-normal] [--no-lazy-sync] [--no-verify]
  *   (--snapshots N: N consecutive frames PATH, PATH.1, ...; --input: forward the iMac's
  *    keyboard and mouse to the host, off by default)
@@ -62,6 +62,7 @@
 #include "jpeglib.h"
 #include "jerror.h"
 #include "jmemsys.h"
+#include "alert.h"
 
 #define RECT GL_TEXTURE_RECTANGLE_EXT
 #define KEY_Q 12
@@ -100,6 +101,24 @@ static double decoder_comp_us = 5000;                /* decoder's declared real-
 static int back = 1;                                 /* decoder only */
 #define TILE_SLOT(b, i) (tiles_mem[b] + (size_t)(i) * TILE * TILE)
 static volatile int running = 1;
+static void volume_apply(float v, int mute);
+static uint8_t *alert_px;
+static const char *snap_path; static double snap_at; static int snap_count = 1, snap_done;
+static void take_snapshot(void) {             /* what's in the back buffer, as a PPM */
+    static uint8_t px[FB_W * FB_H * 3];
+    glReadPixels(0, 0, FB_W, FB_H, GL_RGB, GL_UNSIGNED_BYTE, px);
+    char name[512];
+    if (snap_done) snprintf(name, sizeof name, "%s.%d", snap_path, snap_done); else snprintf(name, sizeof name, "%s", snap_path);
+    FILE *f = fopen(name, "wb");
+    if (f) {
+        fprintf(f, "P6\n%d %d\n255\n", FB_W, FB_H);
+        for (int y = FB_H - 1; y >= 0; y--) fwrite(px + y * FB_W * 3, 1, FB_W * 3, f);
+        fclose(f); printf("snapshot written to %s\n", name); fflush(stdout);
+    }
+    if (++snap_done >= snap_count) snap_path = NULL;
+}                   /* the "lost connection" alert, rendered at startup */
+static volatile int host_quiet;              /* nothing from the host for 3 s: picture dimmed, waiting */
+static double wait_limit_s = 3600;           /* --wait: give up after this long without the host */
 
 static struct {
     volatile uint32_t tiles_applied, tiles_dropped, pool_empty, packets, bad_packets, bytes, last_frame;
@@ -758,10 +777,21 @@ static void *receive_thread(void *arg) {
             PktHdr h; memcpy(&h, pkt, sizeof h);
             if (ntohs(h.magic) != BRIDGE_MAGIC || h.version != BRIDGE_VERSION) { rx.bad_packets++; continue; }
             rx.packets++; rx.bytes += (uint32_t)n; last_rx = now_us();
+            if (h.type == PKT_BYE) { printf("host quit: exiting\n"); fflush(stdout); running = 0; break; }
+            if (h.type == PKT_PAUSE) {               /* the Mac's screens are asleep */
+                if (!host_quiet) { printf("the Mac's screens are asleep: showing the alert\n"); fflush(stdout); host_quiet = 1; }
+                continue;
+            }
+            if (host_quiet && h.type == PKT_FRAME_END) { printf("host back after a pause\n"); fflush(stdout); host_quiet = 0; }
             host = from; host.sin_port = htons(BRIDGE_PORT_HOST); have_host = 1;
             if (!have_host_addr) { host_addr = host; have_host_addr = 1; }
             uint32_t frame = ntohl(h.frame);
             rx.last_frame = frame;
+            if (h.type == PKT_VOLUME && n >= (ssize_t)(sizeof h + sizeof(VolumeMsg))) {
+                VolumeMsg vm; memcpy(&vm, pkt + sizeof h, sizeof vm);
+                int v = ntohs(vm.volume); volume_apply((v > 10000 ? 10000 : v) / 10000.0f, vm.mute);
+                continue;
+            }
             if (h.type == PKT_COPY) {
                 static uint32_t last_copy_frame;     /* copies are sent twice: apply once */
                 int nops = ntohs(h.n_chunks);
@@ -822,9 +852,14 @@ static void *receive_thread(void *arg) {
             }
         }
         double t = now_us();
-        /* The host sends at least every 100 ms even when nothing changes; 10 s of silence
-           means it quit, so give the screen back. */
-        if (last_rx > 0 && t - last_rx > 10e6) { printf("host stopped sending: exiting\n"); fflush(stdout); running = 0; break; }
+        /* The host sends at least every 100 ms even when nothing changes. Silence means the
+           Mac is asleep (or the cable is out): dim the picture and keep waiting, sending stats
+           so the host knows we're here when it wakes. It says PKT_BYE when it really quits;
+           without one we give up after --wait seconds. */
+        if (last_rx > 0 && t - last_rx > 3e6 && !host_quiet) {
+            printf("host silent for 3 s (Mac asleep?): dimming and waiting\n"); fflush(stdout); host_quiet = 1; }
+        if (last_rx > 0 && t - last_rx > wait_limit_s * 1e6) {
+            printf("host silent for %.0f s: exiting\n", wait_limit_s); fflush(stdout); running = 0; break; }
         if (t >= next_stats) {
             next_stats = t + 1e6;
             if (have_host) {
@@ -843,6 +878,71 @@ static void *receive_thread(void *arg) {
     }
     close(s);
     return NULL;
+}
+
+/* ---------------- the Mac's volume keys (PKT_VOLUME) ----------------
+   The iMac's default output device takes the Mac's volume slider and mute. Its own setting is
+   saved at the first change and put back at exit (atexit, also after SIGINT/SIGTERM and
+   Control-Option-Command-Q, which all leave main normally). */
+static AudioDeviceID vol_dev;
+static Float32 vol_saved = -1; static UInt32 mute_saved;
+/* Leopard's built-in output has per-channel volume (no virtual master): use the master element
+   if the device has one, else channels 1 and 2, all set alike. */
+static int vol_elem[3], vol_nelem;
+static OSStatus vol_find(void) {
+    vol_nelem = 0;
+    for (int e = 0; e <= 2 && vol_nelem < 3; e++) {
+        AudioObjectPropertyAddress a = { kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, (AudioObjectPropertyElement)e };
+        Boolean w = 0;
+        if (AudioObjectHasProperty(vol_dev, &a) && !AudioObjectIsPropertySettable(vol_dev, &a, &w) && w) {
+            vol_elem[vol_nelem++] = e;
+            if (e == 0) break;                 /* a master control covers both channels */
+        }
+    }
+    return vol_nelem ? 0 : -1;
+}
+static OSStatus vol_get(Float32 *v, UInt32 *m) {
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, (AudioObjectPropertyElement)vol_elem[0] };
+    UInt32 sz = sizeof *v; OSStatus e = AudioObjectGetPropertyData(vol_dev, &a, 0, NULL, &sz, v);
+    AudioObjectPropertyAddress ma = { kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMaster };
+    sz = sizeof *m; if (AudioObjectGetPropertyData(vol_dev, &ma, 0, NULL, &sz, m)) *m = 0;
+    return e;
+}
+static OSStatus vol_set(Float32 v, UInt32 m) {
+    OSStatus e = 0;
+    for (int k = 0; k < vol_nelem; k++) {
+        AudioObjectPropertyAddress a = { kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, (AudioObjectPropertyElement)vol_elem[k] };
+        e |= AudioObjectSetPropertyData(vol_dev, &a, 0, NULL, sizeof v, &v);
+    }
+    AudioObjectPropertyAddress ma = { kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMaster };
+    Boolean w = 0;
+    if (AudioObjectHasProperty(vol_dev, &ma) && !AudioObjectIsPropertySettable(vol_dev, &ma, &w) && w)
+        AudioObjectSetPropertyData(vol_dev, &ma, 0, NULL, sizeof m, &m);
+    return e;
+}
+static void volume_restore(void) {
+    if (vol_saved < 0) return;
+    vol_set(vol_saved, mute_saved);
+    printf("volume: iMac set back to %.0f%%%s\n", vol_saved * 100, mute_saved ? " (muted)" : "");
+    vol_saved = -1;
+}
+static void volume_apply(float v, int mute) {
+    static float last_v = -1; static int last_m = -1;
+    if (v == last_v && mute == last_m) return;
+    if (!vol_dev) {
+        AudioObjectPropertyAddress d = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster };
+        UInt32 sz = sizeof vol_dev; OSStatus e = AudioObjectGetPropertyData(kAudioObjectSystemObject, &d, 0, NULL, &sz, &vol_dev);
+        if (e || !vol_dev) { printf("volume: no output device (%d)\n", (int)e); fflush(stdout); vol_dev = 0; return; }
+    }
+    if (vol_saved < 0) {                     /* the iMac's own setting, for later */
+        Float32 sv = 0.5f; UInt32 sm = 0;
+        if (vol_find() || vol_get(&sv, &sm)) { printf("volume: the iMac's output has no settable volume\n"); fflush(stdout); return; }
+        vol_saved = sv; mute_saved = sm; atexit(volume_restore);
+        printf("volume: iMac was at %.0f%% (%d control%s)\n", sv * 100, vol_nelem, vol_nelem > 1 ? "s" : "");
+    }
+    OSStatus e1 = vol_set(v, (UInt32)mute);
+    printf("volume: iMac set to %.0f%%%s%s\n", v * 100, mute ? " (muted)" : "", e1 ? " (failed)" : ""); fflush(stdout);
+    last_v = v; last_m = mute;
 }
 
 /* ---------------- input ---------------- */
@@ -999,7 +1099,7 @@ static int setup_display(int *sw, int *sh) {
 
 int main(int argc, char **argv) {
     int use_input = 0; double list_windows_at = 0;
-    double seconds = 0, snap_at = -1; const char *snap_path = NULL; int snap_count = 1, snap_done = 0;
+    double seconds = 0; snap_at = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--snapshot") && i + 2 < argc) { snap_at = atof(argv[++i]); snap_path = argv[++i]; }
@@ -1010,6 +1110,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-cache-flush")) cache_flush = 0;
         else if (!strcmp(argv[i], "--video-565")) video_565 = 1;
         else if (!strcmp(argv[i], "--no-audio")) audio_on = 0;
+        else if (!strcmp(argv[i], "--wait") && i + 1 < argc) wait_limit_s = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--volume-test") && i + 1 < argc) {   /* set, hold 2 s, restore */
+            volume_apply((float)atof(argv[++i]), 0);
+            { Float32 rv = -1; UInt32 rm = 0; if (vol_nelem) vol_get(&rv, &rm); printf("volume: reads back %.0f%%\n", rv * 100); fflush(stdout); }
+            sleep(6); volume_restore(); return 0; }
+        else if (!strcmp(argv[i], "--alert-test") && i + 1 < argc) {   /* render the alert to a raw ARGB file */
+            uint8_t *a = alert_render(); FILE *f = a ? fopen(argv[++i], "wb") : NULL;
+            if (f) { fwrite(a, 4, (size_t)ALERT_W * ALERT_H, f); fclose(f); printf("alert %dx%d\n", ALERT_W, ALERT_H); }
+            return f ? 0 : 1; }
         else if (!strcmp(argv[i], "--audio-delay") && i + 1 < argc) audio_delay_ms = atof(argv[++i]);
         else if (!strcmp(argv[i], "--no-verify")) verify = 0;
         else if (!strcmp(argv[i], "--display-rt")) display_rt = 1;
@@ -1064,6 +1173,7 @@ int main(int argc, char **argv) {
     GLuint fence; glGenFencesAPPLE(1, &fence);
 
     pthread_t rt, dt;
+    alert_px = alert_render();               /* HITheme drawing: main thread, before the others start */
     pthread_create(&rt, NULL, receive_thread, NULL);
     pthread_create(&dt, NULL, decode_thread, NULL);
     pthread_t vt; pthread_create(&vt, NULL, video_thread, NULL);
@@ -1116,6 +1226,40 @@ int main(int argc, char **argv) {
             vqn--; have_video = 1;
         }
         pthread_mutex_unlock(&vlock);
+        {   static int dimmed;                   /* the Mac went quiet: darken what's shown */
+            if (host_quiet && !dimmed) {
+                glDisable(RECT); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glColor4f(0, 0, 0, 0.6f);
+                glBegin(GL_QUADS); glVertex2i(0, 0); glVertex2i(FB_W, 0); glVertex2i(FB_W, FB_H); glVertex2i(0, FB_H); glEnd();
+                glColor4f(1, 1, 1, 1); glEnable(RECT);
+                if (alert_px) {                  /* the Aqua alert, centred (premultiplied alpha) */
+                    static GLuint atex;
+                    if (!atex) {
+                        glGenTextures(1, &atex); glBindTexture(RECT, atex);
+                        glTexParameteri(RECT, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                        glTexParameteri(RECT, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, ALERT_W);
+                        glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_FALSE);
+                        glTexImage2D(RECT, 0, GL_RGBA8, ALERT_W, ALERT_H, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, alert_px);
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, TILE);
+                    } else glBindTexture(RECT, atex);
+                    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    int ax = (FB_W - ALERT_W) / 2, ay = (FB_H - ALERT_H) / 2 - 60;
+                    glBegin(GL_QUADS);
+                    glTexCoord2f(0, 0);             glVertex2i(ax, ay);
+                    glTexCoord2f(ALERT_W, 0);       glVertex2i(ax + ALERT_W, ay);
+                    glTexCoord2f(ALERT_W, ALERT_H); glVertex2i(ax + ALERT_W, ay + ALERT_H);
+                    glTexCoord2f(0, ALERT_H);       glVertex2i(ax, ay + ALERT_H);
+                    glEnd();
+                }
+                glDisable(GL_BLEND);
+                glFinish();
+                if (snap_path) take_snapshot();      /* a test run's snapshot shows the alert */
+                CGLFlushDrawable(ctx); dimmed = 1;
+            } else if (!host_quiet && dimmed) {  /* back: the next frame redraws every tile */
+                memset(shown_ver, 0xFF, sizeof shown_ver); dimmed = 0;
+            }
+        }
         if (!have_new && !have_video) { saw_empty = 1; usleep(1000); goto housekeeping; }
         {
         gpu_busy = 1;
@@ -1192,19 +1336,7 @@ int main(int argc, char **argv) {
             glFinishFenceAPPLE(fence);       /* GPU has finished reading the tile textures */
             fence_us += thread_cpu_us() - c0; }
         gpu_busy = 0;
-        if (snap_path && (now_us() - start) > snap_at * 1e6) {   /* what's on screen, as a PPM */
-            static uint8_t px[FB_W * FB_H * 3];
-            glReadPixels(0, 0, FB_W, FB_H, GL_RGB, GL_UNSIGNED_BYTE, px);
-            char name[512];
-            if (snap_done) snprintf(name, sizeof name, "%s.%d", snap_path, snap_done); else snprintf(name, sizeof name, "%s", snap_path);
-            FILE *f = fopen(name, "wb");
-            if (f) {
-                fprintf(f, "P6\n%d %d\n255\n", FB_W, FB_H);
-                for (int y = FB_H - 1; y >= 0; y--) fwrite(px + y * FB_W * 3, 1, FB_W * 3, f);
-                fclose(f); printf("snapshot written to %s\n", name);
-            }
-            if (++snap_done >= snap_count) snap_path = NULL;
-        }
+        if (snap_path && (now_us() - start) > snap_at * 1e6) take_snapshot();
         {   double c0 = thread_cpu_us();
             CGLFlushDrawable(ctx);           /* swap (a copy, with the backing store) at vblank */
             flush_us += thread_cpu_us() - c0; }

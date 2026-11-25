@@ -6,4 +6,9 @@ typedef void (*audiotap_fn)(const float *l, const float *r, int stride, int fram
    runs. Returns 0 and the sample rate, or -1 (unsupported, or permission refused). */
 int audiotap_start(audiotap_fn cb, int *rate_out);
 void audiotap_stop(void);
+/* Linear gain following this Mac's output volume and mute (1 when not tapping). */
+float audiotap_gain(void);
+/* This Mac's volume slider (0..1) and mute; returns a counter that changes with them, or -1
+   when not tapping. The host sends them to the iMac, which sets its own output volume. */
+int audiotap_volume(float *scalar, int *mute);
 #endif

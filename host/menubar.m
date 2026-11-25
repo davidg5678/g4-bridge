@@ -66,7 +66,8 @@ static BOOL hostRunning(void) {
 }
 
 - (void)setup {
-    self.video = (VideoMode)[[NSUserDefaults standardUserDefaults] integerForKey:@"video"];
+    NSString *vmode = [[NSUserDefaults standardUserDefaults] stringForKey:@"videoMode"];   /* sharp is the default */
+    self.video = [vmode isEqualToString:@"smooth"] ? VIDEO_SMOOTH : [vmode isEqualToString:@"off"] ? VIDEO_OFF : VIDEO_SHARP;
     self.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSMenu *m = [NSMenu new]; m.delegate = self; m.autoenablesItems = NO;
     self.status = [self add:m title:@"Stopped" action:nil key:nil]; self.status.enabled = NO;
@@ -76,8 +77,8 @@ static BOOL hostRunning(void) {
     [m addItem:[NSMenuItem separatorItem]];
     NSMenuItem *v = [self add:m title:@"Video" action:nil key:nil];
     NSMenu *vm = [NSMenu new]; vm.autoenablesItems = NO; v.submenu = vm;
-    self.videoSmooth = [self add:vm title:@"Smooth: 480×300 at 60 fps" action:@selector(pickVideo:) key:nil];
-    self.videoSharp = [self add:vm title:@"Sharper: 720×450 at 30 fps" action:@selector(pickVideo:) key:nil];
+    self.videoSharp = [self add:vm title:@"Sharp: up to 30 fps, sized to the video's frame rate" action:@selector(pickVideo:) key:nil];
+    self.videoSmooth = [self add:vm title:@"Smooth: 60 fps, 480×300" action:@selector(pickVideo:) key:nil];
     self.videoOff = [self add:vm title:@"Off: always use tiles" action:@selector(pickVideo:) key:nil];
     NSMenuItem *note = [[NSMenuItem alloc] initWithTitle:@"Takes effect on the next start" action:nil keyEquivalent:@""];
     note.enabled = NO; [vm addItem:[NSMenuItem separatorItem]]; [vm addItem:note];
@@ -157,7 +158,7 @@ static BOOL hostRunning(void) {
         if (ours) [self.task terminate];                        /* the script's trap stops the host */
         else [[self shell:@"pkill -f G4Bridge.app/Contents/MacOS/G4Bridge"] launch];
     } else {
-        NSString *args = self.video == VIDEO_SHARP ? @"--video-fps 30" : self.video == VIDEO_OFF ? @"--no-video" : @"";
+        NSString *args = self.video == VIDEO_SMOOTH ? @"--video-fps 60" : self.video == VIDEO_OFF ? @"--no-video" : @"";
         if ([[NSUserDefaults standardUserDefaults] boolForKey:@"noAudio"]) args = [args stringByAppendingString:@" --no-audio"];
         self.task = [self shell:[NSString stringWithFormat:@"HOST_ARGS='%@' exec tools/run-screen.sh", args]];
         @try { [self.task launch]; mlog(@"started run-screen.sh (pid %d, HOST_ARGS '%@')", self.task.processIdentifier, args); }
@@ -174,7 +175,7 @@ static BOOL hostRunning(void) {
 
 - (void)pickVideo:(NSMenuItem *)i {
     self.video = i == self.videoSharp ? VIDEO_SHARP : i == self.videoOff ? VIDEO_OFF : VIDEO_SMOOTH;
-    [[NSUserDefaults standardUserDefaults] setInteger:self.video forKey:@"video"];
+    [[NSUserDefaults standardUserDefaults] setObject:self.video == VIDEO_SMOOTH ? @"smooth" : self.video == VIDEO_OFF ? @"off" : @"sharp" forKey:@"videoMode"];
     [self refresh];
 }
 

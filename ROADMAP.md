@@ -30,6 +30,10 @@ copied. It drops to an even 30 fps until the window stops. The fix is to move th
 the window (using the move vector) instead.
 
 ### 4. Sharper video at 60 fps (M–L, needs a benchmark first)
+Partly superseded (2026-11-25): real use showed video at 24–27 fps, so the default is now a sharp mode
+capped at 30 pictures/s and sized to the measured rate. The YUV idea below would still raise that size:
+decoding to planar YUV is ~30% cheaper, if the GPU does the colour conversion (NV_register_combiners;
+packing to 2vuy costs the saving back).
 720×450 at 60 fps failed: decoding takes ~9–12 ms, plus the GPU's 1.3 MB/frame texture fetch.
 - **Idea:** have libjpeg-turbo output YUV (skipping its colour conversion), pack it to 2vuy, and let the
   GeForce convert YCbCr→RGB in hardware. `bench/RESULTS.md` §4 shows the 2vuy client-storage path works.
