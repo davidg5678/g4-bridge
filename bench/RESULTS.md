@@ -107,3 +107,24 @@ Removing the bridge cut median RTT by about 0.4–0.5 ms. What remains is the wi
 - `posix_memalign` doesn't exist before 10.6; use `valloc` (page-aligned).
 - `SO_RCVBUF` requests near `kern.ipc.maxsockbuf` fail silently unless the return value is checked.
 - **macOS Local Network privacy (on the modern Mac)** blocks unapproved third-party binaries from reaching 192.168.2.x (`No route to host`). Apple's own binaries are allowed, so the Mac side of the net test used `/usr/bin/python3` (`tools/netblast.py`). The real host app will need the user's one-time Local Network approval.
+
+## 6. JPEG video frames and one video rectangle (2026-11-24, iMac otherwise idle, bridge stopped)
+
+**Test frames:** the macOS "Sonoma" wallpaper (colour profile stripped, see below) and the synthetic fractal, scaled to video sizes, JPEG 4:2:0. Made with ImageMagick into `build/jpegtest/`.
+
+**Size per frame** (q75): 1440×900 39–74 KB, 720×450 16–28 KB, 480×300 9–15 KB, 360×225 10 KB. Today's 1/4-scale LZ4 video is ~145 KB/frame. So JPEG uses ~1 MB/s at 30–60 fps, a tenth of the wire.
+
+**Decode with Leopard's ImageIO** (`jpegbench`, into a 32-bit bitmap): 1440×900 ~62 ms, 720×450 17–23 ms, 480×300 ~9 ms, 360×225 ~6 ms. Quality barely matters.
+- **Strip colour profiles.** A JPEG with an embedded ICC profile decoded 3–4× slower (colour matching every pixel).
+
+**Pipeline** (`rectbench`): a real-time decoder thread decodes into triple-buffered client-storage BGRA textures, and the display draws the newest one as one full-screen GL_LINEAR quad, vsync on.
+
+| video | fps (paced) | shown | each frame held | decoder CPU |
+| :--- | ---: | ---: | :--- | ---: |
+| 360×225 | 60 | 59.8/s | 1 refresh, all | 36% |
+| **480×300** | **60** | 59.9/s | 1 refresh, all | **54%** |
+| **720×450** | **30** | 29.9/s | 2 refreshes, all | **52%** |
+| 720×450 | 40 | 20/s | uneven | 71%: CPU saturated, display starved |
+| 1440×900, no decode | max | 30/s | 2 | the GPU's 5 MB/frame texture DMA alone |
+
+Unpaced decoding with a real-time thread starves the display (4 fps shown), so a video decoder must be paced to its target rate. One scaled quad has no tile seams.

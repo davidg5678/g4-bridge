@@ -12,7 +12,7 @@ HOST_CFLAGS := -std=gnu99 -O2 -Wall -Wno-unused-function -Ibench
 IMAC    := imac
 REMOTE  := bridge
 
-PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth build/ppc/winlist
+PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth build/ppc/winlist build/ppc/jpegbench build/ppc/rectbench
 HOST_BINS := build/host/netbench build/host/G4Bridge.app
 
 all: $(PPC_BINS) $(HOST_BINS)
@@ -38,6 +38,12 @@ build/ppc/netbench: bench/netbench.c bench/common.h | build/ppc
 # ---- Milestone 1: client (iMac) and host (Mac) ----
 build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -Iproto -o $@ $< build/ppc/lz4.o -framework OpenGL -framework ApplicationServices
+
+build/ppc/jpegbench: bench/jpegbench.c | build/ppc
+	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework ApplicationServices
+
+build/ppc/rectbench: bench/rectbench.c | build/ppc
+	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework OpenGL -framework ApplicationServices
 
 build/ppc/winlist: bench/winlist.c | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework ApplicationServices
