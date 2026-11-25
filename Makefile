@@ -37,18 +37,19 @@ build/ppc/netbench: bench/netbench.c bench/common.h | build/ppc
 
 # ---- Milestone 1: client (iMac) and host (Mac) ----
 build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o build/ljt/libturbojpeg.a | build/ppc
-	$(PPC_CC) $(PPC_CFLAGS) -Iproto -Ithird_party/libjpeg-turbo/src -o $@ $< build/ppc/lz4.o build/ljt/libturbojpeg.a \
+	$(PPC_CC) $(PPC_CFLAGS) -Iproto -Ithird_party/libjpeg-turbo/src -Ibuild/ljt -o $@ $< build/ppc/lz4.o build/ljt/libturbojpeg.a \
 	  -framework OpenGL -framework ApplicationServices
 
 # libjpeg-turbo for the iMac (AltiVec SIMD), built with CMake: third_party/libjpeg-turbo
 LJT := build/ljt
-$(LJT)/libturbojpeg.a: | build/ppc
+$(LJT)/libturbojpeg.a: third_party/libjpeg-turbo/src/jdcolor.c third_party/libjpeg-turbo/src/jdmerge.c | build/ppc
 	cmake -S third_party/libjpeg-turbo -B $(LJT) -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/toolchain/ppc-darwin9.cmake \
-	  -DENABLE_SHARED=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DCMAKE_BUILD_TYPE=Release >/dev/null
+	  -DENABLE_SHARED=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+	  -DG4_EXTRA_CFLAGS=-DG4BRIDGE_NATIVE_RGB565 >/dev/null   # see third_party/libjpeg-turbo/G4BRIDGE-PATCHES.md
 	cmake --build $(LJT) -j8 >/dev/null
 
 build/ppc/jpegbench: bench/jpegbench.c $(LJT)/libturbojpeg.a | build/ppc
-	$(PPC_CC) $(PPC_CFLAGS) -Ithird_party/libjpeg-turbo/src -o $@ $< $(LJT)/libturbojpeg.a -framework ApplicationServices
+	$(PPC_CC) $(PPC_CFLAGS) -Ithird_party/libjpeg-turbo/src -I$(LJT) -o $@ $< $(LJT)/libturbojpeg.a -framework ApplicationServices
 
 build/ppc/rectbench: bench/rectbench.c | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework OpenGL -framework ApplicationServices

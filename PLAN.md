@@ -245,6 +245,14 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **Cursor:** without `--inject`, the Mac's pointer is captured into the frames and the iMac hides its own idle cursor.
 - **Not yet tested:** real video playback on the bridge display, and the cursor on the real screen.
 
+### Follow-ups (2026-11-24, late)
+- **Row artifacts (user report: short horizontal rows that appear and later vanish).** The drift check stayed at 0 mismatches through ~500 real-use passes, so tile memory was right; the GPU was reading stale data. Likely cause: the GPU reads tile memory over AGP straight from RAM, while the decoder's writes can sit in the G4's write-back caches (32-byte lines = 16 pixels of a row). Fix: `dcbst` every slot written for a frame before queueing it, and video pictures after decoding. Costs ~1 ms decoder time per scrolling frame; `--no-cache-flush` turns it off. **Awaiting the user's visual check.**
+- **Faster switch to video:** tiles changed in each of the last 5 frames, no scroll in the last second, box stable 3 frames (~0.13 s, was ~0.23 s).
+  - A 3-frame version took the test window (scrolling log + animations) for video. Inside a video region scroll copies stop, so it stayed video and fell to 30 fps. Hence the scroll memory.
+- **Pixel-exact video rectangle:** trimmed to the pixels that change (accumulated over 15 frames). Tiles partly covered are sent sharp when their outside part changes, and the client redraws the picture over them. FrameEnd carries the active rectangle, so a late picture never covers fresh tiles.
+- **RGB565 video (`--video-565`, off by default):** needed a libjpeg-turbo patch (its big-endian 565 output is byte-swapped, which looked "deep fried"; see `third_party/libjpeg-turbo/G4BRIDGE-PATCHES.md`). It didn't help: 565 conversion isn't SIMD, so 480×300 cost 68% vs 63% CPU, and 720×450 at 60 still didn't hold (~12.5 ms decode).
+- **Auto-exit:** the host exits after 5 s without client packets (6 s measured), and the client after 10 s without host packets (11 s measured). `tools/run-screen.sh` without seconds runs until you quit, with no snapshot. Quitting on the iMac now cleans up the Mac side at once.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

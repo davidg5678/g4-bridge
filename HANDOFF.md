@@ -25,7 +25,7 @@ Turn an Early 2003 17" iMac G4 (1 GHz G4, GeForce4 MX, 1440×900 LCD, 1 GB RAM) 
 - `main` = through Milestone 4. Current branch: **`text-quality`** (it contains `milestone-5-capture`). Neither is merged into main yet; the user approves merges.
 - `.gitignore` excludes the toolchain build, the SDK and the dmg (Apple's, not redistributable), and `build/`.
 - Layout:
-  - `proto/bridge_proto.h`: wire protocol, v5.
+  - `proto/bridge_proto.h`: wire protocol, v6 (PKT_VIDEO).
   - `client/client.c`: iMac, ppc.
   - `host/`: Mac app. `host.c`, `capture.m` (virtual display + ScreenCaptureKit), `aa.c` (text pipeline), `bundle/Info.plist`.
   - `bench/`: benchmarks, `inputsynth`, `winlist`.
@@ -33,7 +33,7 @@ Turn an Early 2003 17" iMac G4 (1 GHz G4, GeForce4 MX, 1440×900 LCD, 1 GB RAM) 
 
 ## Build and run
 - `make` builds `build/ppc/*` and `build/host/G4Bridge.app` (signed with the self-signed "G4Bridge Local Signing" cert in the login keychain, so macOS approvals survive rebuilds). `make deploy` rsyncs to `imac:bridge/`.
-- `tools/run-screen.sh SECS`: real capture.
+- `tools/run-screen.sh [SECS]`: real capture; without SECS it runs until you quit (either side exits a few seconds after the other stops).
   - Env vars: `HOST_ARGS`, `CLIENT_ARGS`, `SYNTH` (don't use `SYNTH`).
   - It keeps the Mac awake with `caffeinate` during the run.
   - Logs go to `build/logs/{host,client}.log`.

@@ -127,13 +127,17 @@ typedef struct {
 
 typedef struct {
     uint32_t input_seq;          /* newest InputEvent.seq whose effect is in this frame (0 = none) */
+    uint16_t vx, vy, vw, vh;     /* active video rectangle (PKT_VIDEO), vw = 0 when none */
 } FrameEnd;
 
 /* PKT_VIDEO: a region that keeps moving (a playing video) is sent as one downscaled JPEG per
    frame instead of tiles; the iMac decodes it and the GPU scales it up over the rectangle.
-   PktHdr (n_chunks = 1) + VideoHdr + len bytes of the JPEG starting at offset. Tiles under
-   the rectangle aren't sent while it's active; when it stops, the last picture stays on
-   screen until the host re-sends those tiles sharp. */
+   PktHdr (n_chunks = 1) + VideoHdr + len bytes of the JPEG starting at offset. The
+   rectangle is pixel-exact. Tiles entirely inside it aren't sent while it's active; tiles
+   partly inside are sent (sharp) when their outside part changes, and the client redraws
+   the picture over them. Each FrameEnd names the active rectangle; when it stops, the last
+   picture stays on screen until the host re-sends those tiles sharp. */
+#define VIDEO_RECT_MAX ((FB_W + 1) * (FB_H + 1))
 typedef struct {
     uint16_t x, y, w, h;         /* screen rectangle (tile-aligned, clipped to the screen) */
     uint16_t jw, jh;             /* JPEG size (the rectangle downscaled) */

@@ -493,6 +493,12 @@ static const JLONG dither_matrix[4] = {
 
 static INLINE boolean is_big_endian(void)
 {
+#ifdef G4BRIDGE_NATIVE_RGB565
+  /* G4Bridge patch: the "BE" packing stores RGB565 byte-swapped (little-endian layout) even
+     on big-endian CPUs. The iMac's GL wants native 16-bit 5-6-5, which on PowerPC is what
+     the "LE" packing (a plain native short) produces. */
+  return FALSE;
+#endif
   int test_value = 1;
   if (*(char *)&test_value != 1)
     return TRUE;

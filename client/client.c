@@ -55,6 +55,8 @@
 #include "bridge_proto.h"
 #include "lz4.h"
 #include "turbojpeg.h"
+#include <setjmp.h>
+#include "jpeglib.h"
 
 #define RECT GL_TEXTURE_RECTANGLE_EXT
 #define KEY_Q 12
@@ -197,6 +199,7 @@ typedef struct {
     uint16_t idx, total;
     uint32_t frame;
     uint32_t input_seq;                              /* Q_MARK: newest input this frame reflects */
+    uint16_t vrect[4];                               /* Q_MARK: active video rectangle (w = 0: none) */
     double arrived_us;                               /* Q_MARK: when the frame end arrived */
     uint8_t *buf;
     CopyOp op;                                       /* Q_COPY, already in host byte order */
@@ -249,12 +252,27 @@ static uint32_t tile_ver[N_TILES];                    /* latest version of each 
 static uint32_t buf_ver[NBUFS][N_TILES];              /* version each copy holds (decoder only) */
 static uint32_t buf_input_seq[NBUFS];                 /* newest input each copy reflects */
 static uint32_t buf_frame[NBUFS];                     /* host frame number each copy shows */
+static uint16_t buf_vrect[NBUFS][4];                  /* video rectangle active in that frame */
 /* Lazy buffer sync. A new back copy is a few frames old. Tiles that changed only in older
    frames are copied in right away; tiles the last frame changed (likely to change again,
    e.g. a scrolling region) are left STALE and resolved when this frame touches them: a copy
    op reads their rows from the previous frame's copy (src) straight into the back copy, and
    a full-resolution tile overwrites them, so the old whole-tile memcpy (~1 MB per scrolling
    frame) mostly disappears. Anything still stale at the frame end is copied then. */
+/* CPU cache flush before the GPU reads tile memory. The GPU fetches textures straight from
+   RAM over AGP, but the decoder's writes can sit in the G4's write-back caches (32-byte lines
+   = 16 pixels of one row) until evicted. The GPU then draws stale 16-pixel runs: short
+   horizontal rows that persist until that tile is next redrawn. The drift check can't see
+   this (it reads through the cache). So every slot written for a frame is pushed to RAM
+   (dcbst) before the frame is queued. --no-cache-flush turns it off. */
+static int cache_flush = 1;
+static uint8_t written[N_TILES];                      /* slots written since the last flush (decoder only) */
+static volatile uint32_t flushed_tiles;
+static inline void flush_range(const void *p, size_t n) {
+    const char *c = (const char *)((uintptr_t)p & ~(uintptr_t)31), *e = (const char *)p + n;
+    for (; c < e; c += 32) __asm__ volatile("dcbst 0,%0" : : "r"(c) : "memory");
+    __asm__ volatile("sync" : : : "memory");
+}
 static int src_buf = 0;                               /* the previous finished copy (decoder only) */
 static uint8_t stale[N_TILES];                        /* back's tile must come from src_buf */
 static uint8_t touched[N_TILES];                      /* changed by the frame being decoded */
@@ -265,7 +283,7 @@ static void ensure_synced(int i) {
     memcpy(TILE_SLOT(back, i), TILE_SLOT(src_buf, i), TILE_MAX_BYTES);
     tile_scale[back][i] = tile_scale[src_buf][i];
     buf_ver[back][i] = buf_ver[src_buf][i];
-    stale[i] = 0; sync_lazy_tiles++;
+    stale[i] = 0; sync_lazy_tiles++; written[i] = 1;
 }
 
 static void apply_tile(const Ready *r) {
@@ -279,7 +297,7 @@ static void apply_tile(const Ready *r) {
        copies from or onto scaled tiles, and the verify skips them. So neither needs the
        old content (syncing whole slots for scaled video tiles was ~130 MB/s of memcpy). */
     if (stale[i]) { stale[i] = 0; sync_skipped++; }
-    touched[i] = 1;
+    touched[i] = 1; written[i] = 1;
     uint16_t *slot = TILE_SLOT(b, i), *dst = sc ? tmp : slot;   /* full-res decodes in place */
     if (CODEC_ENC(r->codec) == CODEC_RAW565) {
         if (r->total != raw) { rx.tiles_dropped++; return; }
@@ -329,7 +347,7 @@ static void apply_copy(const CopyOp *op) {
         for (int c = c0; c < c1; c++) {
             int i = ty * TILES_X + c;
             if (stale[i]) { stale[i] = 0; sync_skipped++; }
-            touched[i] = 1; tile_scale[b][i] = 0; buf_ver[b][i] = ++tile_ver[i];
+            touched[i] = 1; written[i] = 1; tile_scale[b][i] = 0; buf_ver[b][i] = ++tile_ver[i];
         }
 }
 
@@ -380,6 +398,7 @@ static void *decode_thread(void *arg) {
             if (r.input_seq) last_input_seq = r.input_seq;
             buf_input_seq[back] = last_input_seq;
             buf_frame[back] = r.frame;
+            memcpy(buf_vrect[back], r.vrect, sizeof r.vrect);
             {   double lag = now_us() - r.arrived_us;          /* how long the decoder took after the frame end arrived */
                 lag_sum_us += lag; lag_n++; if (lag > lag_max_us) lag_max_us = lag; if (lag > 10000) lag_over10++; }
             {   static double lt; double tn = now_us();      /* frame completion cadence */
@@ -390,6 +409,9 @@ static void *decode_thread(void *arg) {
                oldest. Then write the next frame into a copy that is neither shown nor queued. */
             double t_s = now_us(); int n = 0;
             for (int i = 0; i < N_TILES; i++) if (stale[i]) ensure_synced(i);   /* finish this frame */
+            if (cache_flush)                         /* to RAM before the GPU may read it */
+                for (int i = 0; i < N_TILES; i++) if (written[i]) { flush_range(TILE_SLOT(back, i), TILE_MAX_BYTES); flushed_tiles++; }
+            memset(written, 0, sizeof written);
             int done = back;
             pthread_mutex_lock(&flip_lock);
             queue[qn] = done; qtime[qn] = now_us(); qn++;
@@ -413,7 +435,7 @@ static void *decode_thread(void *arg) {
                         if ((n & 7) == 0) wait_for_bus();
                         memcpy(TILE_SLOT(back, i), TILE_SLOT(done, i), TILE_MAX_BYTES);
                         tile_scale[back][i] = tile_scale[done][i];
-                        buf_ver[back][i] = buf_ver[done][i]; n++;
+                        buf_ver[back][i] = buf_ver[done][i]; n++; written[i] = 1;
                     }
                 }
                 touched[i] = 0;
@@ -465,6 +487,30 @@ static VideoHdr vin_hdr;                                                       /
 static int vfront = 0, vdecoding = 1, vq[VNB], vqn; static double vqtime[VNB];   /* (vlock) */
 static VideoHdr vbuf_hdr[VNB];                                                 /* what each buffer shows */
 static volatile uint32_t video_decoded, video_dropped; static volatile double video_decode_us;
+/* Video pictures decode to 32-bit ARGB (TurboJPEG, AltiVec colour conversion). --video-565
+   decodes to RGB565 instead (half the bytes for the GPU), but libjpeg-turbo's 565 conversion
+   isn't SIMD: 480x300 at 60 fps cost 68% CPU vs 63%, and 720x450 at 60 still didn't hold
+   (decode ~12.5 ms in the pipeline). Needs the G4BRIDGE_NATIVE_RGB565 library patch. */
+static int video_565 = 0;
+static int vbpp(void) { return video_565 ? 2 : 4; }
+struct jerr_jmp { struct jpeg_error_mgr pub; jmp_buf jb; };
+static void jerr_exit(j_common_ptr c) { longjmp(((struct jerr_jmp *)c->err)->jb, 1); }
+static void jerr_silent(j_common_ptr c, int lvl) { (void)c; (void)lvl; }
+static int decode_565(struct jpeg_decompress_struct *ci, const uint8_t *src, int len, uint8_t *dst, int w, int h) {
+    struct jerr_jmp *je = (struct jerr_jmp *)ci->err;
+    if (setjmp(je->jb)) { jpeg_abort_decompress(ci); return 0; }
+    jpeg_mem_src(ci, src, (unsigned long)len);
+    if (jpeg_read_header(ci, TRUE) != JPEG_HEADER_OK || (int)ci->image_width != w || (int)ci->image_height != h) {
+        jpeg_abort_decompress(ci); return 0; }
+    ci->out_color_space = JCS_RGB565; ci->dct_method = JDCT_ISLOW; ci->dither_mode = JDITHER_NONE;
+    jpeg_start_decompress(ci);
+    while (ci->output_scanline < ci->output_height) {
+        JSAMPROW row = dst + (size_t)ci->output_scanline * w * 2;
+        jpeg_read_scanlines(ci, &row, 1);
+    }
+    jpeg_finish_decompress(ci);
+    return 1;
+}
 
 static void video_received(const VideoHdr *h, const uint8_t *data) {
     pthread_mutex_lock(&vlock);
@@ -480,6 +526,9 @@ static void *video_thread(void *arg) {
     (void)arg;
     set_realtime(16687, 9000);
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+    struct jpeg_decompress_struct ci; struct jerr_jmp je;
+    ci.err = jpeg_std_error(&je.pub); je.pub.error_exit = jerr_exit; je.pub.emit_message = jerr_silent;
+    jpeg_create_decompress(&ci);
     for (;;) {
         pthread_mutex_lock(&vlock);
         while (!vin_new && running) pthread_cond_wait(&vcond, &vlock);
@@ -488,9 +537,11 @@ static void *video_thread(void *arg) {
         int b = vdecoding;
         pthread_mutex_unlock(&vlock);
         double t0 = now_us();
-        int ok = !tj3DecompressHeader(tj, src, len) && tj3Get(tj, TJPARAM_JPEGWIDTH) == h.jw &&
+        int ok = video_565 ? decode_565(&ci, src, len, vmem[b], h.jw, h.jh)
+               : !tj3DecompressHeader(tj, src, len) && tj3Get(tj, TJPARAM_JPEGWIDTH) == h.jw &&
                  tj3Get(tj, TJPARAM_JPEGHEIGHT) == h.jh &&
                  !tj3Decompress8(tj, src, len, vmem[b], h.jw * 4, TJPF_ARGB);   /* A,R,G,B bytes = GL BGRA/8888_REV */
+        if (ok && cache_flush) flush_range(vmem[b], (size_t)h.jw * h.jh * vbpp());
         video_decode_us += now_us() - t0;
         pthread_mutex_lock(&vlock);
         vin_busy = -1;
@@ -507,7 +558,7 @@ static void *video_thread(void *arg) {
         video_decoded++;
         pthread_mutex_unlock(&vlock);
     }
-    tj3Destroy(tj);
+    tj3Destroy(tj); jpeg_destroy_decompress(&ci);
     return NULL;
 }
 
@@ -527,14 +578,14 @@ static void *receive_thread(void *arg) {
 
     static uint8_t pkt[65536];
     struct sockaddr_in host; int have_host = 0;
-    double next_stats = now_us() + 1e6;
+    double next_stats = now_us() + 1e6, last_rx = 0;
     while (running) {
         struct sockaddr_in from; socklen_t fl = sizeof from;
         ssize_t n = recvfrom(s, pkt, sizeof pkt, 0, (struct sockaddr *)&from, &fl);
         if (n >= (ssize_t)sizeof(PktHdr)) {
             PktHdr h; memcpy(&h, pkt, sizeof h);
             if (ntohs(h.magic) != BRIDGE_MAGIC || h.version != BRIDGE_VERSION) { rx.bad_packets++; continue; }
-            rx.packets++; rx.bytes += (uint32_t)n;
+            rx.packets++; rx.bytes += (uint32_t)n; last_rx = now_us();
             host = from; host.sin_port = htons(BRIDGE_PORT_HOST); have_host = 1;
             if (!have_host_addr) { host_addr = host; have_host_addr = 1; }
             uint32_t frame = ntohl(h.frame);
@@ -577,6 +628,7 @@ static void *receive_thread(void *arg) {
                 if (n >= (ssize_t)(sizeof h + sizeof(FrameEnd))) {
                     FrameEnd fe; memcpy(&fe, pkt + sizeof h, sizeof fe);
                     e.input_seq = ntohl(fe.input_seq);
+                    e.vrect[0] = ntohs(fe.vx); e.vrect[1] = ntohs(fe.vy); e.vrect[2] = ntohs(fe.vw); e.vrect[3] = ntohs(fe.vh);
                 }
                 enqueue(&e);
             } else if (h.type == PKT_TILES) {
@@ -591,6 +643,9 @@ static void *receive_thread(void *arg) {
             }
         }
         double t = now_us();
+        /* The host sends at least every 100 ms even when nothing changes; 10 s of silence
+           means it quit, so give the screen back. */
+        if (last_rx > 0 && t - last_rx > 10e6) { printf("host stopped sending: exiting\n"); fflush(stdout); running = 0; break; }
         if (t >= next_stats) {
             next_stats = t + 1e6;
             if (have_host) {
@@ -773,6 +828,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--input")) use_input = 1;
         else if (!strcmp(argv[i], "--no-jitter-buffer")) jitter_buffer = 0;
         else if (!strcmp(argv[i], "--no-lazy-sync")) lazy_sync = 0;
+        else if (!strcmp(argv[i], "--no-cache-flush")) cache_flush = 0;
+        else if (!strcmp(argv[i], "--video-565")) video_565 = 1;
         else if (!strcmp(argv[i], "--no-verify")) verify = 0;
         else if (!strcmp(argv[i], "--display-rt")) display_rt = 1;
         else if (!strcmp(argv[i], "--display-normal")) display_rt = 0;
@@ -886,6 +943,7 @@ int main(int argc, char **argv) {
            store, the back buffer still holds the previous frame after each swap. Drawing all
            345 tiles made the GPU fetch the whole screen over AGP every refresh (~11 ms),
            which overran the refresh once the decoder competed for memory bandwidth. */
+        int drew_under_video = 0;
         for (int k = 0; k < N_ATLAS; k++) {
             int bound = 0;
             for (int i = k * ATLAS_TILES; i < (k + 1) * ATLAS_TILES && i < N_TILES; i++) {
@@ -893,6 +951,8 @@ int main(int argc, char **argv) {
                 shown_ver[i] = buf_ver[fb][i]; tiles_drawn++;
                 if (!bound) { glBindTexture(RECT, tex[fb][k]); glBegin(GL_QUADS); bound = 1; }
                 int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, w = tile_w(i), h = tile_h(i);
+                {   const uint16_t *v = buf_vrect[fb];
+                    if (v[2] && x0 < v[0] + v[2] && x0 + w > v[0] && y0 < v[1] + v[3] && y0 + h > v[1]) drew_under_video = 1; }
                 float ty = (float)((i - k * ATLAS_TILES) * TILE);
                 int sc = tile_scale[fb][i];
                 if (!sc) {                       /* 1:1, texel centres exactly on pixels */
@@ -911,7 +971,13 @@ int main(int argc, char **argv) {
             }
             if (bound) glEnd();
         }
-        if (have_video) {                        /* the video picture, scaled over its rectangle */
+        /* The video picture goes over its rectangle when a new one is ready, or when tiles
+           partly under it were just redrawn; only while the shown frame says that rectangle
+           is active (a picture decoded after the video stopped must not cover fresh tiles). */
+        const uint16_t *vrc = buf_vrect[fb];
+        VideoHdr vfh = vbuf_hdr[vfront];
+        int vmatch = vrc[2] && (vtex_w[vfront] || have_video) && vfh.x == vrc[0] && vfh.y == vrc[1] && vfh.w == vrc[2] && vfh.h == vrc[3];
+        if (vmatch && (have_video || drew_under_video)) {   /* the video picture, scaled over its rectangle */
             int b = vfront; VideoHdr vh = vbuf_hdr[b];
             glBindTexture(RECT, vtex[b]);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, vh.jw);
@@ -923,9 +989,13 @@ int main(int argc, char **argv) {
                 glTextureRangeAPPLE(RECT, VIDEO_MAX_W * VIDEO_MAX_H * 4, vmem[b]);
                 glTexParameteri(RECT, GL_TEXTURE_STORAGE_HINT_APPLE, GL_STORAGE_SHARED_APPLE);
                 glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_TRUE);
-                glTexImage2D(RECT, 0, GL_RGB8, vh.jw, vh.jh, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, vmem[b]);
+                if (video_565) glTexImage2D(RECT, 0, GL_RGB5, vh.jw, vh.jh, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, vmem[b]);
+                else glTexImage2D(RECT, 0, GL_RGB8, vh.jw, vh.jh, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, vmem[b]);
                 vtex_w[b] = vh.jw; vtex_h[b] = vh.jh;
-            } else glTexSubImage2D(RECT, 0, 0, 0, vh.jw, vh.jh, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, vmem[b]);
+            } else if (have_video) {
+                if (video_565) glTexSubImage2D(RECT, 0, 0, 0, vh.jw, vh.jh, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, vmem[b]);
+                else glTexSubImage2D(RECT, 0, 0, 0, vh.jw, vh.jh, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, vmem[b]);
+            }
             glPixelStorei(GL_UNPACK_ROW_LENGTH, TILE);
             glBegin(GL_QUADS);
             glTexCoord2f(0, 0);           glVertex2i(vh.x, vh.y);

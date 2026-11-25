@@ -336,8 +336,9 @@ static int strip_tiles_full_res(int c, int y, int h) {
 
 /* Mark a strip's rows as scrolling: such tiles are never downscaled as "motion" (blurry
    text), and scaled ones get re-sent sharp so the next frame's copy can use them. */
+static uint8_t scrolled_recently[N_TILES];   /* frames left (60) in which this tile can't start a video region */
 static void mark_scrolling(int c, int y, int h) {
-    for (int ty = y / TILE; ty <= (y + h - 1) / TILE; ty++) scrolling[ty * TILES_X + c] = 8;
+    for (int ty = y / TILE; ty <= (y + h - 1) / TILE; ty++) { scrolling[ty * TILES_X + c] = 8; scrolled_recently[ty * TILES_X + c] = 60; }
 }
 
 static void apply_copy_to_model(const CopyOp *o) {
@@ -499,24 +500,64 @@ static void send_copies(const CopyOp *ops, int n) {
 
 /* ---------------- video rectangle (PKT_VIDEO) ---------------- */
 #define VSCALE 7                        /* model scale of tiles the video covers (host only) */
-static int use_video = 1, video_fps = 60;
+static int use_video = 1, video_fps = 60, video_pixels = 0;   /* --video-pixels: picture budget override */
 static double video_quality = 0.5;      /* ImageIO scale: 0.5 is about JPEG quality 78 */
-static struct { int active, x0, y0, x1, y1; } vr;   /* in tiles, inclusive */
+static struct { int active, x0, y0, x1, y1;          /* detected region, in tiles (inclusive) */
+                int px, py, pw, ph; } vr;              /* pixel-exact rectangle inside it */
+static int vacc_x0, vacc_y0, vacc_x1, vacc_y1, vacc_frames;   /* changed-pixel bounds, accumulating */
+static uint16_t prev_sent_video[FB_W * FB_H];        /* the frame the last video picture was made from */
 static uint32_t vst_frames, vst_bytes, vst_jw, vst_jh, vst_w, vst_h;
-static inline int in_video(int i) {
-    int tx = i % TILES_X, ty = i / TILES_X;
-    return vr.active && tx >= vr.x0 && tx <= vr.x1 && ty >= vr.y0 && ty <= vr.y1;
+/* 2: tile entirely inside the video rectangle (not sent); 1: partly inside (sent sharp when
+   its outside part changes); 0: outside. */
+static inline int video_overlap(int i) {
+    if (!vr.active) return 0;
+    int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, x1 = x0 + tile_w(i), y1 = y0 + tile_h(i);
+    if (x1 <= vr.px || x0 >= vr.px + vr.pw || y1 <= vr.py || y0 >= vr.py + vr.ph) return 0;
+    return x0 >= vr.px && x1 <= vr.px + vr.pw && y0 >= vr.py && y1 <= vr.py + vr.ph ? 2 : 1;
+}
+static inline int in_video(int i) { return video_overlap(i) == 2; }
+/* Does tile i differ between a and b outside the video rectangle? */
+static int tile_differs_outside(const uint16_t *a, const uint16_t *b, int i) {
+    int x0 = (i % TILES_X) * TILE, y0 = (i / TILES_X) * TILE, tw = tile_w(i), th = tile_h(i);
+    for (int r = y0; r < y0 + th; r++) {
+        const uint16_t *pa = a + r * FB_W, *pb = b + r * FB_W;
+        int inside_row = r >= vr.py && r < vr.py + vr.ph;
+        for (int x = x0; x < x0 + tw; x++) {
+            if (inside_row && x >= vr.px && x < vr.px + vr.pw) { x = vr.px + vr.pw - 1; continue; }
+            if (pa[x] != pb[x]) return 1;
+        }
+    }
+    return 0;
+}
+/* Called before prev is overwritten: grow the changed-pixel bounds inside the region. */
+static void video_track_pixels(void) {
+    if (!vr.active) return;
+    int X0 = vr.x0 * TILE, Y0 = vr.y0 * TILE;
+    int X1 = (vr.x1 + 1) * TILE < FB_W ? (vr.x1 + 1) * TILE : FB_W, Y1 = (vr.y1 + 1) * TILE < FB_H ? (vr.y1 + 1) * TILE : FB_H;
+    for (int y = Y0; y < Y1; y++) {
+        const uint16_t *a = cur + y * FB_W, *b = prev + y * FB_W;
+        if (!memcmp(a + X0, b + X0, (X1 - X0) * 2)) continue;
+        int l = X0, r = X1 - 1;
+        while (a[l] == b[l]) l++;
+        while (a[r] == b[r]) r--;
+        if (l < vacc_x0) vacc_x0 = l; if (r > vacc_x1) vacc_x1 = r;
+        if (y < vacc_y0) vacc_y0 = y; if (y > vacc_y1) vacc_y1 = y;
+    }
 }
 
-/* Find a region that keeps moving: the bounding box of tiles that changed in at least 6 of
-   the last 8 frames (scrolls excluded), at least 12 tiles filling half the box, the same box
-   (+-1 tile) for 8 frames. It ends when under a fifth of its tiles changed in the last two
-   frames for 15 frames. A dragged window never holds still long enough to qualify. */
+/* Find a region that keeps moving: the bounding box of tiles that changed in each of the
+   last 5 frames and weren't part of a scroll in the last second, at least 12 tiles filling
+   half the box, the same box (+-1 tile) for 3 frames: ~0.13 s. (Once a region is video, scroll
+   copies stop inside it, so a scrolling panel taken for video would stay video: hence the
+   long scroll memory.) It ends when under a fifth of its tiles changed in the
+   last two frames for 15 frames. A dragged window never holds still long enough to qualify.
+   Inside the box, the picture is trimmed to the pixels that actually change (accumulated
+   over 15 frames, then every 30; it grows at once when they spread). */
 static void video_detect(void) {
     static int cx0, cy0, cx1, cy1, cand_frames, quiet;
     int x0 = TILES_X, y0 = TILES_Y, x1 = -1, y1 = -1, n = 0;
     for (int i = 0; i < N_TILES; i++)
-        if (!scrolling[i] && __builtin_popcount(motion_bits[i]) >= 6) {
+        if (!scrolled_recently[i] && (motion_bits[i] & 0x1F) == 0x1F) {
             int tx = i % TILES_X, ty = i / TILES_X; n++;
             if (tx < x0) x0 = tx; if (tx > x1) x1 = tx; if (ty < y0) y0 = ty; if (ty > y1) y1 = ty;
         }
@@ -524,16 +565,37 @@ static void video_detect(void) {
     if (valid && abs(x0 - cx0) <= 1 && abs(y0 - cy0) <= 1 && abs(x1 - cx1) <= 1 && abs(y1 - cy1) <= 1) cand_frames++;
     else if (valid) { cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1; cand_frames = 1; }
     else cand_frames = 0;
-    if (cand_frames >= 8 && (!vr.active || cx0 != vr.x0 || cy0 != vr.y0 || cx1 != vr.x1 || cy1 != vr.y1)) {
-        if (!vr.active) printf("video: rectangle %d,%d %dx%d tiles\n", cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+    if (cand_frames >= 3 && (!vr.active || cx0 != vr.x0 || cy0 != vr.y0 || cx1 != vr.x1 || cy1 != vr.y1)) {
+        if (!vr.active) printf("video: region %d,%d %dx%d tiles\n", cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
         vr.active = 1; vr.x0 = cx0; vr.y0 = cy0; vr.x1 = cx1; vr.y1 = cy1; quiet = 0;
+        vr.px = cx0 * TILE; vr.py = cy0 * TILE;                       /* whole box until trimmed */
+        vr.pw = ((cx1 + 1) * TILE < FB_W ? (cx1 + 1) * TILE : FB_W) - vr.px;
+        vr.ph = ((cy1 + 1) * TILE < FB_H ? (cy1 + 1) * TILE : FB_H) - vr.py;
+        vacc_x0 = vacc_y0 = 1 << 30; vacc_x1 = vacc_y1 = -1; vacc_frames = 0;
+    }
+    if (vr.active && vacc_x1 >= 0) {
+        int nx0 = vacc_x0 & ~1, ny0 = vacc_y0 & ~1, nx1 = (vacc_x1 + 2) & ~1, ny1 = (vacc_y1 + 2) & ~1;   /* even edges */
+        if (nx1 > FB_W) nx1 = FB_W; if (ny1 > FB_H) ny1 = FB_H;
+        int grow = nx0 < vr.px || ny0 < vr.py || nx1 > vr.px + vr.pw || ny1 > vr.py + vr.ph;
+        if (++vacc_frames >= (vr.pw == 0 ? 1 : 15) && (grow || vacc_frames >= 15)) {
+            int ox = vr.px, oy = vr.py, ow = vr.pw, oh = vr.ph;
+            if (grow && vacc_frames < 15) {                          /* spread: grow now, keep what we had */
+                int ex1 = vr.px + vr.pw, ey1 = vr.py + vr.ph;
+                if (nx0 > vr.px) nx0 = vr.px; if (ny0 > vr.py) ny0 = vr.py;
+                if (nx1 < ex1) nx1 = ex1; if (ny1 < ey1) ny1 = ey1;
+            }
+            vr.px = nx0; vr.py = ny0; vr.pw = nx1 - nx0; vr.ph = ny1 - ny0;
+            if (vr.px != ox || vr.py != oy || vr.pw != ow || vr.ph != oh)
+                printf("video: picture %d,%d %dx%d\n", vr.px, vr.py, vr.pw, vr.ph);
+            if (vacc_frames >= 15) { vacc_x0 = vacc_y0 = 1 << 30; vacc_x1 = vacc_y1 = -1; vacc_frames = 0; }
+        }
     }
     if (vr.active) {
         int moving = 0, total = 0;
         for (int ty = vr.y0; ty <= vr.y1; ty++)
             for (int tx = vr.x0; tx <= vr.x1; tx++) { total++; moving += (motion_bits[ty * TILES_X + tx] & 3) != 0; }
         quiet = moving * 5 < total ? quiet + 1 : 0;
-        if (quiet >= 15) { vr.active = 0; printf("video: stopped\n"); }
+        if (quiet >= 15) { vr.active = 0; vr.pw = vr.ph = 0; printf("video: stopped\n"); }
     }
 }
 
@@ -544,10 +606,9 @@ static void video_detect(void) {
 static int send_video(void) {
     static uint8_t xrgb[FB_W * FB_H * 4], jbuf[VIDEO_MAX_BYTES];
     static uint8_t pkt[MAX_DATAGRAM];
-    int x = vr.x0 * TILE, y = vr.y0 * TILE;
-    int w = ((vr.x1 + 1) * TILE < FB_W ? (vr.x1 + 1) * TILE : FB_W) - x;
-    int h = ((vr.y1 + 1) * TILE < FB_H ? (vr.y1 + 1) * TILE : FB_H) - y;
-    int budget = video_fps >= 60 ? 150000 : 330000, d = 1;
+    int x = vr.px, y = vr.py, w = vr.pw, h = vr.ph;
+    if (w < 8 || h < 8) return 0;
+    int budget = video_pixels > 0 ? video_pixels : video_fps >= 60 ? 150000 : 330000, d = 1;
     while ((w / d) * (h / d) > budget) d++;
     int jw = w / d, jh = h / d, n2 = d * d;
     for (int oy = 0; oy < jh; oy++)
@@ -583,7 +644,8 @@ static void send_frame_end(uint32_t input_seq) {
     flush_dgram();
     struct { PktHdr h; FrameEnd fe; } __attribute__((packed)) m = {
         { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_FRAME_END, htonl(cur_frame), htons(dgram_seq), htons(dgram_seq) },
-        { htonl(input_seq) } };
+        { htonl(input_seq), htons((uint16_t)(vr.active ? vr.px : 0)), htons((uint16_t)(vr.active ? vr.py : 0)),
+          htons((uint16_t)(vr.active ? vr.pw : 0)), htons((uint16_t)(vr.active ? vr.ph : 0)) } };
     send_raw(&m, sizeof m);
 }
 
@@ -642,11 +704,13 @@ static int have_feedback;
 static ClientStats prev_cs; static int have_cs;
 static volatile int client_presented = -1;   /* new frames the iMac showed in its last second */
 
+static double last_client_us;           /* when anything last arrived from the iMac */
 static void poll_client(void) {
     uint8_t in[4096]; ssize_t r;
     while ((r = recv(sock, in, sizeof in, 0)) >= (ssize_t)sizeof(PktHdr)) {
         PktHdr h; memcpy(&h, in, sizeof h);
         if (ntohs(h.magic) != BRIDGE_MAGIC) continue;
+        last_client_us = now_us();
         if (h.type == PKT_INPUT) {
             int n = ntohs(h.n_chunks);
             for (int k = 0; k < n && (ssize_t)(sizeof h + (k + 1) * sizeof(InputEvent)) <= r; k++) {
@@ -824,10 +888,11 @@ static void *frame_loop(void *arg) {
         }
         /* motion history vs the previous rendered frame */
         for (int i = 0; i < N_TILES; i++) motion_bits[i] = (uint8_t)((motion_bits[i] << 1) | tile_differs(cur, prev, i));
+        if (use_video) video_track_pixels();
         memcpy(prev, cur, FB_W * FB_H * 2);
 
         /* 3. scroll detection against the model */
-        for (int i = 0; i < N_TILES; i++) if (scrolling[i]) scrolling[i]--;
+        for (int i = 0; i < N_TILES; i++) { if (scrolling[i]) scrolling[i]--; if (scrolled_recently[i]) scrolled_recently[i]--; }
         int nops = 0;
         if (use_copy) {
             memset(strip_dirty, 0, sizeof strip_dirty);
@@ -846,9 +911,13 @@ static void *frame_loop(void *arg) {
         double bytes = 0;
         if (vr.active) {                                /* the moving region as one JPEG */
             int any = 0;
-            for (int i = 0; i < N_TILES; i++) if (in_video(i) && dirty[i]) { any = 1; break; }
-            if (any) bytes += send_video();
-            for (int i = 0; i < N_TILES; i++) if (in_video(i)) { if (any) model_update(i, VSCALE); dirty[i] = 0; }
+            for (int i = 0; i < N_TILES; i++) if (video_overlap(i) && tile_differs(cur, prev_sent_video, i)) { any = 1; break; }
+            if (any) { bytes += send_video(); memcpy(prev_sent_video, cur, FB_W * FB_H * 2); }
+            for (int i = 0; i < N_TILES; i++) {
+                int ov = video_overlap(i);
+                if (ov == 2) { if (any) model_update(i, VSCALE); dirty[i] = 0; }
+                else if (ov == 1) dirty[i] = (uint8_t)(tile_scale_m[i] || tile_differs_outside(cur, shown, i));
+            }
             if (video_fps <= 30 && !cadence_fixed && cadence < 2) cadence = 2;
         }
         int sent_trickle = 0;
@@ -857,7 +926,8 @@ static void *frame_loop(void *arg) {
            for all of them, so neighbouring tiles match: 1/2 if that fits, otherwise 1/4. */
         int n_motion = 0, n_static = 0;
         for (int i = 0; i < N_TILES; i++) if (dirty[i] && !in_video(i)) {
-            if (use_scale && !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3) n_motion++; else n_static++;
+            if (use_scale && !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3 && !video_overlap(i)) n_motion++;
+            else n_static++;
         }
         motion_age = n_motion >= 8 || vr.active ? 0 : motion_age + 1;
         double est_static = n_static * 1500.0;
@@ -870,7 +940,7 @@ static void *frame_loop(void *arg) {
             for (int k = 0; k < N_TILES; k++) {
                 int i = pass == 3 ? (trickle_pos + k) % N_TILES : k;
                 if (in_video(i)) continue;
-                int motion = !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3, sc = 0;
+                int motion = !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3 && !video_overlap(i), sc = 0;
                 if (pass == 0) { if (!dirty[i] || (use_scale && motion)) continue; }
                 else if (pass == 1) { if (!dirty[i] || !use_scale || !motion) continue;
                                       sc = motion_sc; }
@@ -948,6 +1018,10 @@ static void *frame_loop(void *arg) {
             memset(&st, 0, sizeof st); stat_bytes = 0;
         }
         if (seconds > 0 && t - start > seconds * 1e6) break;
+        /* The iMac sends feedback every frame and stats every second. Silence for 5 s means
+           its client quit (or the cable is out): stop, which also removes the virtual display
+           so no windows are stranded on a screen nobody sees. */
+        if (last_client_us > 0 && t - last_client_us > 5e6) { printf("iMac client stopped responding: exiting\n"); break; }
     }
     printf("host done: %u frames\n", cur_frame);
     exit(0);
@@ -966,6 +1040,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--no-video")) { use_video = 0; continue; }
         if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 30 : 60; i++; continue; }
         if (!strcmp(a, "--video-quality") && v) { video_quality = atof(v); i++; continue; }
+        if (!strcmp(a, "--video-pixels") && v) { video_pixels = atoi(v); i++; continue; }
         if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }
         if (!strcmp(a, "--inject")) { inject = 1; continue; }
         if (!strcmp(a, "--test-window")) { test_window = 1; continue; }

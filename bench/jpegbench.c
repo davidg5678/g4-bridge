@@ -5,12 +5,13 @@
  * upsampling, decoding to ARGB bytes (the same layout GL takes as BGRA/8888_REV).
  *   jpegbench [-n N] [-t] FILE.jpg...
  */
-#include "turbojpeg.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <mach/mach_time.h>
 #include <ApplicationServices/ApplicationServices.h>
+#include "turbojpeg.h"
+#include "jpeglib.h"
 
 static double now_ms(void) {
     static mach_timebase_info_data_t tb;
@@ -46,7 +47,34 @@ int main(int argc, char **argv) {
             }
             const char *base = strrchr(argv[a], '/'); base = base ? base + 1 : argv[a];
             char sz[32]; snprintf(sz, sizeof sz, "%dx%d", w, h);
-            printf("%-26s %8ld %9s %12.1f %12.1f\n", base, len, sz, ms[0], ms[1]);
+            /* RGB565 via the libjpeg API (what the client uses): speed, and colour check
+               against the ARGB decode (mean |difference| per channel, in 0..255 units). */
+            unsigned short *p565 = valloc((size_t)w * h * 2);
+            struct jpeg_decompress_struct ci; struct jpeg_error_mgr je;
+            ci.err = jpeg_std_error(&je); jpeg_create_decompress(&ci);
+            double s565 = 0;
+            for (int i = -2; i < n; i++) {
+                double t0 = now_ms();
+                jpeg_mem_src(&ci, buf, len); jpeg_read_header(&ci, TRUE);
+                ci.out_color_space = JCS_RGB565; ci.dither_mode = JDITHER_NONE; ci.dct_method = JDCT_ISLOW;
+                jpeg_start_decompress(&ci);
+                while (ci.output_scanline < ci.output_height) {
+                    JSAMPROW row = (JSAMPROW)(p565 + ci.output_scanline * w); jpeg_read_scanlines(&ci, &row, 1); }
+                jpeg_finish_decompress(&ci);
+                if (i >= 0) s565 += now_ms() - t0;
+            }
+            jpeg_destroy_decompress(&ci);
+            tj3Set(tj, TJPARAM_FASTDCT, 0); tj3Set(tj, TJPARAM_FASTUPSAMPLE, 0);
+            tj3Decompress8(tj, buf, len, px, w * 4, TJPF_ARGB);
+            double err = 0;
+            for (int k = 0; k < w * h; k++) {
+                unsigned v = p565[k];                       /* native 16-bit, as GL reads it */
+                int r = (v >> 11) << 3, g = ((v >> 5) & 63) << 2, b = (v & 31) << 3;
+                err += abs(r - px[k * 4 + 1]) + abs(g - px[k * 4 + 2]) + abs(b - px[k * 4 + 3]);
+            }
+            printf("%-26s %8ld %9s %12.1f %12.1f | rgb565 %5.1f ms, colour error %.1f\n", base, len, sz, ms[0], ms[1],
+                   s565 / n, err / (3.0 * w * h));
+            free(p565);
             fflush(stdout); free(px); free(buf);
         }
         return 0;
