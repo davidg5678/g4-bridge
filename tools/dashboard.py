@@ -49,7 +49,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        if e.errno == 48:   # EADDRINUSE: most likely a dashboard is already serving
+            print(f"Port {port} is busy: a dashboard is probably already running at http://127.0.0.1:{port}")
+            print(f"(or pick another port: python3 tools/dashboard.py {port + 1})")
+            sys.exit(1)
+        raise
     print(f"G4 bridge dashboard: http://127.0.0.1:{port}  (Ctrl-C to stop)")
     try:
         srv.serve_forever()
