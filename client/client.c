@@ -1,6 +1,6 @@
 /* iMac G4 display-bridge client.
  *
- *   client [--input] [--seconds N] [--snapshot SECS PATH] [--snapshots N]
+ *   client [--input] [--no-jitter-buffer] [--seconds N] [--snapshot SECS PATH] [--snapshots N]
  *   (--snapshots N: N consecutive frames PATH, PATH.1, ...; --input: forward the iMac's
  *    keyboard and mouse to the host, off by default)
  *
@@ -11,12 +11,13 @@
  * - Decode (precedence -4, just below the display): applies the queue in order into the
  *   BACK copy of tile memory. Copy ops move rows; full-resolution tiles decode straight
  *   into their slot; 1/2 and 1/4 tiles decode into the slot's top-left corner and the GPU
- *   scales them up. At each end-of-frame marker it sends PKT_FEEDBACK, hands the finished
- *   copy over as READY, and brings another copy up to date to write the next frame into.
- *   Triple buffering: the GPU reads the FRONT copy over AGP while it draws, and nothing ever
+ *   scales them up. At each end-of-frame marker it sends PKT_FEEDBACK, queues the finished
+ *   copy for the display, and brings a free copy up to date to write the next frame into.
+ *   Four copies: the GPU reads the FRONT copy over AGP while it draws, and nothing ever
  *   writes memory the GPU may be reading, so a half-applied frame (scattered stale rows on
- *   moving edges, torn tiles) can't be drawn. The third copy means the decoder never waits
- *   for the display: with two, it idled ~half the time and frames bunched up (judder).
+ *   moving edges, torn tiles) can't be drawn. The decoder never waits for the display (with
+ *   two copies it idled ~half the time), and up to two finished frames form a jitter buffer
+ *   so the display can show exactly one per refresh.
  * - Main/display (normal priority): full-screen CGL on the captured display, synced to
  *   vblank. (As a real-time thread, its vblank wait starved the decoder.) The tile slots
  *   ARE the textures: 12 "atlas" textures of 31 tiles each use client storage +
@@ -68,11 +69,22 @@ static inline int tile_h(int i) { int y0 = (i / TILES_X) * TILE; return FB_H - y
 /* ---------------- shared state ---------------- */
 /* Tile-major framebuffer, three copies: tile i is a contiguous 64x64 block (LZ4's output
    layout, so tiles decode in place) and the memory is also the texture memory. The display
-   draws from tiles_mem[front]; the decoder writes tiles_mem[back]; tiles_mem[ready] (if any)
-   is a finished frame waiting for the display. */
-#define NBUFS 3
+   draws from tiles_mem[front]; the decoder writes tiles_mem[back]; finished frames wait in a
+   FIFO (the jitter buffer) until the display shows them, one per refresh. */
+#define NBUFS 4                                      /* front + up to 2 queued + back */
+#define MAX_QUEUED 2
 static uint16_t *tiles_mem[NBUFS];
-static volatile int front = 0, ready = -1;           /* protected by flip_lock */
+static volatile int front = 0;                       /* protected by flip_lock */
+static int queue[NBUFS], qn;                         /* finished copies, oldest first (flip_lock) */
+static double qtime[NBUFS];                          /* when each was finished */
+static int jitter_buffer = 1;
+static int decoder_prio = 0;                         /* precedence; 100 = real-time (--decoder-prio rt) */
+static int display_rt = 1;
+static double decoder_comp_us = 5000;                /* decoder's declared real-time budget per frame period */
+/* Memory-bus courtesy: while the GPU fetches tile textures over AGP for a draw, the decoder
+   holds off its memcpy-heavy work (copies, buffer sync, tile decode), so the draw finishes
+   before vblank. The G4's ~300 MB/s bus was saturated: ~5 MB per scrolling frame. */
+                          /* display thread real-time too (--display-normal turns off) */
 static int back = 1;                                 /* decoder only */
 #define TILE_SLOT(b, i) (tiles_mem[b] + (size_t)(i) * TILE * TILE)
 static volatile int running = 1;
@@ -82,6 +94,25 @@ static struct {
     volatile uint32_t decode_us;
 } rx;
 static volatile uint32_t frames_presented;
+static uint32_t judder_repeats, judder_skips, judder_frames;   /* display thread */
+static uint32_t repeats_starved, repeats_overrun;     /* repeats with no frame ready / with one waiting */
+static int saw_empty;                                 /* since the last present, a loop found nothing to show */
+static volatile uint32_t done_bunched, done_gapped;  /* decoder: frames finished <8 ms / >25 ms apart */
+static volatile uint32_t arrive_gapped;              /* frame ends arriving >25 ms apart */
+/* per-frame decoder profile: worst frame each second (wall, own CPU, and where the time went) */
+static double fr_start, fr_cpu0, fr_copy, fr_tile;   /* decoder only */
+static volatile double decoder_cpu_us;               /* decoder thread CPU time, updated per frame */
+static volatile double worst_wall, worst_cpu, worst_copy, worst_tile, worst_sync, worst_wait;
+static double thread_cpu_us(void) {
+    thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    mach_port_t t = mach_thread_self();
+    thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&bi, &n);
+    mach_port_deallocate(mach_task_self(), t);
+    return bi.user_time.seconds * 1e6 + bi.user_time.microseconds + bi.system_time.seconds * 1e6 + bi.system_time.microseconds;
+}
+static volatile double lag_max_us, lag_sum_us; static volatile uint32_t lag_n, lag_over10;   /* arrival -> decoded */
+static double fence_us, flush_us;                    /* display thread CPU spent in those calls, per report */
+static double refresh_us = 16687;                    /* measured 59.93 Hz (bench/RESULTS.md) */
 
 static void cpu_ticks(uint64_t *busy, uint64_t *total) {   /* whole machine */
     host_cpu_load_info_data_t li; mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
@@ -97,6 +128,15 @@ static double now_us(void) {
     return (double)mach_absolute_time() * tb.numer / tb.denom / 1000.0;
 }
 
+static volatile int gpu_busy;
+static volatile double bus_wait_us;
+static int bus_courtesy = 0;                         /* --bus-courtesy (experimental; fence also waits for the swap) */
+static inline void wait_for_bus(void) {
+    if (!bus_courtesy || !gpu_busy) return;
+    double t0 = now_us();
+    while (gpu_busy && running) usleep(150);
+    bus_wait_us += now_us() - t0;
+} 
 static void set_realtime(double period_us, double comp_us) {
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     double k = 1000.0 * tb.denom / tb.numer;
@@ -151,6 +191,7 @@ typedef struct {
     uint16_t idx, total;
     uint32_t frame;
     uint32_t input_seq;                              /* Q_MARK: newest input this frame reflects */
+    double arrived_us;                               /* Q_MARK: when the frame end arrived */
     uint8_t *buf;
     CopyOp op;                                       /* Q_COPY, already in host byte order */
 } Ready;
@@ -201,9 +242,11 @@ static volatile uint8_t tile_scale[NBUFS][N_TILES];   /* scale each slot holds, 
 static uint32_t tile_ver[N_TILES];                    /* latest version of each tile */
 static uint32_t buf_ver[NBUFS][N_TILES];              /* version each copy holds (decoder only) */
 static uint32_t buf_input_seq[NBUFS];                 /* newest input each copy reflects */
+static uint32_t buf_frame[NBUFS];                     /* host frame number each copy shows */
 
 static void apply_tile(const Ready *r) {
     static uint16_t tmp[TILE * TILE];
+    wait_for_bus();
     int i = r->idx, sc = CODEC_SCALE(r->codec), side = TILE >> sc, raw = side * side * 2;
     if (sc > MAX_SCALE) { rx.tiles_dropped++; return; }
     int b = back;
@@ -234,6 +277,7 @@ static void apply_copy(const CopyOp *op) {
     int c0 = x / TILE, c1 = (x + w + TILE - 1) / TILE, b = back;
     int step = dy > 0 ? -1 : 1, r = dy > 0 ? y + h - 1 : y;   /* don't overwrite rows not yet copied */
     for (int k = 0; k < h; k++, r += step) {
+        if ((k & 31) == 0) wait_for_bus();
         int sr = r - dy;
         for (int c = c0; c < c1; c++) {
             uint16_t *d = TILE_SLOT(b, (r / TILE) * TILES_X + c) + (r % TILE) * TILE;
@@ -245,8 +289,8 @@ static void apply_copy(const CopyOp *op) {
         for (int c = c0; c < c1; c++) { int i = ty * TILES_X + c; tile_scale[b][i] = 0; buf_ver[b][i] = ++tile_ver[i]; }
 }
 
-/* Hand-over: the decoder publishes a finished copy as `ready`; the display makes it the
-   front right after the GPU fence (so the old front is no longer being read). */
+/* Hand-over: the decoder queues finished copies; the display makes the oldest the front at
+   the top of its loop, after the previous draw's fence (so the old front is no longer read). */
 static pthread_mutex_t flip_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t front_input_seq;
 static volatile uint32_t flips, sync_tiles, superseded;
@@ -272,7 +316,8 @@ static void send_feedback(int s) {
 
 static void *decode_thread(void *arg) {
     (void)arg;
-    set_precedence(-4);
+    if (decoder_prio == 100) set_realtime(16687, decoder_comp_us);
+    else set_precedence(decoder_prio);
     int fs = socket(AF_INET, SOCK_DGRAM, 0);         /* feedback goes out from here */
     for (;;) {
         pthread_mutex_lock(&rq_lock);
@@ -282,31 +327,53 @@ static void *decode_thread(void *arg) {
         rq_tail++;
         double t_item = now_us();
         pthread_mutex_unlock(&rq_lock);
-        if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); busy_us += now_us() - t_item; }
-        else if (r.kind == Q_COPY) { apply_copy(&r.op); busy_us += now_us() - t_item; }
+        if (fr_start == 0) { fr_start = t_item; fr_cpu0 = thread_cpu_us(); fr_copy = fr_tile = 0; }
+        if (r.kind == Q_TILE) { apply_tile(&r); pool_put(r.buf); double d = now_us() - t_item; busy_us += d; fr_tile += d; }
+        else if (r.kind == Q_COPY) { apply_copy(&r.op); double d = now_us() - t_item; busy_us += d; fr_copy += d; }
         else {
             applied_frame = r.frame; send_feedback(fs);
             static uint32_t last_input_seq;
             if (r.input_seq) last_input_seq = r.input_seq;
             buf_input_seq[back] = last_input_seq;
-            /* Publish the finished copy. If the display hasn't taken the previous one yet,
-               this newer frame supersedes it, and that copy becomes the next back. */
+            buf_frame[back] = r.frame;
+            {   double lag = now_us() - r.arrived_us;          /* how long the decoder took after the frame end arrived */
+                lag_sum_us += lag; lag_n++; if (lag > lag_max_us) lag_max_us = lag; if (lag > 10000) lag_over10++; }
+            {   static double lt; double tn = now_us();      /* frame completion cadence */
+                if (lt > 0) { double d = tn - lt; if (d < 8000) done_bunched++; else if (d > 25000) done_gapped++; }
+                lt = tn; }
+            /* Queue the finished copy for the display. If more than MAX_QUEUED are waiting
+               (the source runs slightly faster than the iMac's refresh, or a burst), drop the
+               oldest. Then write the next frame into a copy that is neither shown nor queued. */
             int done = back;
             pthread_mutex_lock(&flip_lock);
-            if (ready >= 0) { back = ready; superseded++; }
-            else back = (0 + 1 + 2) - front - done;          /* the copy that is neither */
-            ready = done;
+            queue[qn] = done; qtime[qn] = now_us(); qn++;
+            if (qn > MAX_QUEUED) {
+                memmove(queue, queue + 1, (qn - 1) * sizeof queue[0]);
+                memmove(qtime, qtime + 1, (qn - 1) * sizeof qtime[0]);
+                qn--; superseded++;
+            }
+            int used[NBUFS] = { 0 }; used[front] = 1;
+            for (int k = 0; k < qn; k++) used[queue[k]] = 1;
+            for (int b2 = 0; b2 < NBUFS; b2++) if (!used[b2]) { back = b2; break; }
             pthread_mutex_unlock(&flip_lock);
             /* Bring the new back copy up to date from the frame just finished. It's not the
                front (the GPU finished with it before the display moved off it). */
             double t_s = now_us(); int n = 0;
             for (int i = 0; i < N_TILES; i++) if (buf_ver[back][i] != buf_ver[done][i]) {
+                if ((n & 7) == 0) wait_for_bus();
                 memcpy(TILE_SLOT(back, i), TILE_SLOT(done, i), TILE_MAX_BYTES);
                 tile_scale[back][i] = tile_scale[done][i];
                 buf_ver[back][i] = buf_ver[done][i]; n++;
             }
             sync_tiles += n;
-            sync_us += now_us() - t_s;
+            double t_e = now_us();
+            sync_us += t_e - t_s;
+            {   double wall = t_e - fr_start;               /* first item of this frame -> synced */
+                if (wall > worst_wall) {
+                    worst_wall = wall; worst_cpu = thread_cpu_us() - fr_cpu0;
+                    worst_copy = fr_copy; worst_tile = fr_tile; worst_sync = t_e - t_s;
+                }
+                fr_start = 0; decoder_cpu_us = thread_cpu_us(); }
             if (r.frame % VERIFY_EVERY == 0 && have_host_addr) {   /* state right after this frame */
                 static uint8_t vbuf[sizeof(PktHdr) + N_TILES * 5];
                 PktHdr h = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_VERIFY, htonl(r.frame), 0, htons(N_TILES) };
@@ -368,7 +435,8 @@ static void *receive_thread(void *arg) {
                 }
             } else if (h.type == PKT_FRAME_END) {
                 Ready e; memset(&e, 0, sizeof e);
-                e.kind = Q_MARK; e.frame = frame;
+                e.kind = Q_MARK; e.frame = frame; e.arrived_us = now_us();
+                {   static double la; if (la > 0 && e.arrived_us - la > 25000) arrive_gapped++; la = e.arrived_us; }
                 if (n >= (ssize_t)(sizeof h + sizeof(FrameEnd))) {
                     FrameEnd fe; memcpy(&fe, pkt + sizeof h, sizeof fe);
                     e.input_seq = ntohl(fe.input_seq);
@@ -566,6 +634,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--snapshot") && i + 2 < argc) { snap_at = atof(argv[++i]); snap_path = argv[++i]; }
         else if (!strcmp(argv[i], "--snapshots") && i + 1 < argc) snap_count = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--input")) use_input = 1;
+        else if (!strcmp(argv[i], "--no-jitter-buffer")) jitter_buffer = 0;
+        else if (!strcmp(argv[i], "--display-rt")) display_rt = 1;
+        else if (!strcmp(argv[i], "--bus-courtesy")) bus_courtesy = 1;
+        else if (!strcmp(argv[i], "--decoder-budget") && i + 1 < argc) decoder_comp_us = atof(argv[++i]) * 1000;
+        else if (!strcmp(argv[i], "--decoder-prio") && i + 1 < argc) {   /* rt, or a precedence like -4, 0, 4 */
+            const char *v = argv[++i]; decoder_prio = !strcmp(v, "rt") ? 100 : atoi(v); }
         else if (!strcmp(argv[i], "--windows")) list_windows_at = 3;
     }
 
@@ -621,6 +695,7 @@ int main(int argc, char **argv) {
     memset(shown_ver, 0xFF, sizeof shown_ver);  /* first frame draws everything */
     uint32_t tiles_drawn = 0;
     double lat_sum = 0, lat_max = 0, lat_min = 1e9; int lat_n = 0;
+    if (display_rt) set_realtime(16687, 3000);  /* light (~8% CPU) but must run on time */
     double start = now_us(), next_report = start + 1e6;
     uint32_t last_applied = 0, last_frames = 0, last_bytes = 0;
     uint64_t cb0, ct0; cpu_ticks(&cb0, &ct0);
@@ -634,15 +709,23 @@ int main(int argc, char **argv) {
            screen keeps showing the last one, and the GPU and memory bus stay idle). */
         static int first_draw = 1;               /* the starting checkerboard, before any frame */
         int have_new = first_draw; first_draw = 0;
+        /* Jitter buffer: show the oldest finished frame once a second one is waiting, or once
+           it has waited a full refresh. A frame that arrives a little late is then covered,
+           and motion advances exactly one frame per refresh (instead of stalling and then
+           jumping). Costs up to one refresh of latency; --no-jitter-buffer shows frames at once. */
         pthread_mutex_lock(&flip_lock);
-        if (ready >= 0) {
-            front = ready; ready = -1; flips++;
+        if (qn > 0 && (!jitter_buffer || qn >= 2 || now_us() - qtime[0] >= refresh_us)) {
+            front = queue[0];
+            memmove(queue, queue + 1, (qn - 1) * sizeof queue[0]);
+            memmove(qtime, qtime + 1, (qn - 1) * sizeof qtime[0]);
+            qn--; flips++;
             front_input_seq = buf_input_seq[front];
             have_new = 1;
         }
         pthread_mutex_unlock(&flip_lock);
-        if (!have_new) { usleep(1000); goto housekeeping; }
+        if (!have_new) { saw_empty = 1; usleep(1000); goto housekeeping; }
         {
+        gpu_busy = 1;
         int fb = front;                          /* only this thread changes front */
         uint32_t seq_drawn = front_input_seq;    /* newest input whose effect this draw shows */
         /* Only tiles that changed since the last presented frame are drawn: with a backing
@@ -676,7 +759,10 @@ int main(int argc, char **argv) {
         }
         glSetFenceAPPLE(fence);
         glFlush();
-        glFinishFenceAPPLE(fence);           /* GPU has finished reading the tile textures */
+        {   double c0 = thread_cpu_us();
+            glFinishFenceAPPLE(fence);       /* GPU has finished reading the tile textures */
+            fence_us += thread_cpu_us() - c0; }
+        gpu_busy = 0;
         if (snap_path && (now_us() - start) > snap_at * 1e6) {   /* what's on screen, as a PPM */
             static uint8_t px[FB_W * FB_H * 3];
             glReadPixels(0, 0, FB_W, FB_H, GL_RGB, GL_UNSIGNED_BYTE, px);
@@ -690,8 +776,25 @@ int main(int argc, char **argv) {
             }
             if (++snap_done >= snap_count) snap_path = NULL;
         }
-        CGLFlushDrawable(ctx);               /* swap (a copy, with the backing store) at vblank */
+        {   double c0 = thread_cpu_us();
+            CGLFlushDrawable(ctx);           /* swap (a copy, with the backing store) at vblank */
+            flush_us += thread_cpu_us() - c0; }
         frames_presented++;
+        {   /* judder: was every refresh a new frame (repeats), and every host frame shown (skips)? */
+            static double last_t; static uint32_t last_frame;
+            double t_now = now_us();
+            uint32_t fr = buf_frame[fb];
+            if (last_t > 0 && fr > last_frame && fr - last_frame < 30) {
+                int refreshes = (int)((t_now - last_t) / refresh_us + 0.5);
+                if (refreshes > 1 && refreshes < 30) {
+                    judder_repeats += refreshes - 1;
+                    if (saw_empty) repeats_starved += refreshes - 1; else repeats_overrun += refreshes - 1;
+                }
+                if (fr - last_frame > 1) judder_skips += fr - last_frame - 1;
+                judder_frames++;
+            }
+            last_t = t_now; last_frame = fr; saw_empty = 0;
+        }
         static uint32_t seq_measured;
         if (seq_drawn > seq_measured && seq_drawn <= in_seq && in_seq - seq_drawn < 1024) {
             double lat = (now_us() - in_sent_us[seq_drawn % 1024]) / 1000.0;   /* captured -> on screen */
@@ -713,6 +816,28 @@ int main(int argc, char **argv) {
                 lat_sum = lat_max = 0; lat_min = 1e9; lat_n = 0;
             }
             in_events = 0;
+            if (judder_frames) printf("judder: %u new frames, %u repeated refreshes (%u no frame ready, %u display "
+                                      "overran), %u skipped frames | decoded frames bunched %u, gapped %u\n",
+                                      judder_frames, judder_repeats, repeats_starved, repeats_overrun, judder_skips,
+                                      done_bunched, done_gapped);
+            done_bunched = done_gapped = 0; repeats_starved = repeats_overrun = 0;
+            if (lag_n) printf("frame ends: arrived gapped %u | decoded after arrival: avg %.1f ms, max %.1f ms, %u over 10 ms\n",
+                              arrive_gapped, lag_sum_us / lag_n / 1000, lag_max_us / 1000, lag_over10);
+            arrive_gapped = 0; lag_sum_us = lag_max_us = 0; lag_n = lag_over10 = 0;
+            printf("decoder held off for the GPU: %.0f ms/s\n", bus_wait_us / 1000); bus_wait_us = 0;
+            printf("worst frame: %.1f ms wall, %.1f ms on CPU | copies %.1f, tiles %.1f, sync %.1f ms\n",
+                   worst_wall / 1000, worst_cpu / 1000, worst_copy / 1000, worst_tile / 1000, worst_sync / 1000);
+            worst_wall = worst_cpu = worst_copy = worst_tile = worst_sync = 0;
+            {   static int32_t f0, cow0, pi0;                 /* this process's VM faults */
+                task_events_info_data_t ev; mach_msg_type_number_t en = TASK_EVENTS_INFO_COUNT;
+                task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &en);
+                printf("vm: %d faults/s (%d copy-on-write, %d page-ins)\n", ev.faults - f0, ev.cow_faults - cow0, ev.pageins - pi0);
+                f0 = ev.faults; cow0 = ev.cow_faults; pi0 = ev.pageins; }
+            {   static double disp0, dec0; double disp = thread_cpu_us(), dec = decoder_cpu_us;
+                printf("thread CPU ms/s: display %.0f (of which fence wait %.0f, flush %.0f), decoder %.0f\n",
+                       (disp - disp0) / 1000, fence_us / 1000, flush_us / 1000, (dec - dec0) / 1000);
+                disp0 = disp; dec0 = dec; fence_us = flush_us = 0; }
+            judder_frames = judder_repeats = judder_skips = 0;
             printf("buffers: %u swaps/s, %u frames superseded, %u tiles synced/s, %u tiles drawn/s | decoder ms/s: "
                    "work %.0f, syncing %.0f\n", flips, superseded, sync_tiles, tiles_drawn, busy_us / 1000, sync_us / 1000);
             tiles_drawn = 0;

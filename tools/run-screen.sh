@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 SECS=${1:-15}
 case "$SECS" in ''|*[!0-9]*|0) echo "seconds must be a positive integer" >&2; exit 1;; esac
 mkdir -p build/logs; rm -f build/logs/host.log build/logs/client.log
+caffeinate -i -d -t $((SECS + 20)) &   # keep the Mac awake for this run only (sleep killed earlier runs)
 ssh imac "cd bridge && ./client --seconds $((SECS + 6)) --snapshot $((SECS - 2)) /tmp/g4snap.ppm $CLIENT_ARGS" > build/logs/client.log 2>&1 &
 CLIENT=$!
 sleep 3
