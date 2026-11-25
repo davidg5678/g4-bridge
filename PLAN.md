@@ -253,6 +253,15 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **RGB565 video (`--video-565`, off by default):** needed a libjpeg-turbo patch (its big-endian 565 output is byte-swapped, which looked "deep fried"; see `third_party/libjpeg-turbo/G4BRIDGE-PATCHES.md`). It didn't help: 565 conversion isn't SIMD, so 480×300 cost 68% vs 63% CPU, and 720×450 at 60 still didn't hold (~12.5 ms decode).
 - **Auto-exit:** the host exits after 5 s without client packets (6 s measured), and the client after 10 s without host packets (11 s measured). `tools/run-screen.sh` without seconds runs until you quit, with no snapshot. Quitting on the iMac now cleans up the Mac side at once.
 
+### Video detection vs dragged windows (2026-11-24, late)
+User: dragging windows got bad after the faster switch, though video was good. The 3-frame, ±1-tile box check accepted a slowly dragged window.
+- **Entry now needs:** the largest 8-connected cluster of tiles changing in each of the last 5 frames, no scroll there in the last second, ≥24 tiles filling half its box. The changed area's edges must stay within 3 px for 6 frames, about 0.18 s.
+  - Edges come from per-column/per-row change counts; columns or rows under a quarter of the busiest are ignored, so a nearby counter, clock or pointer doesn't move them.
+- **Exit:** at once when both opposite edges move for 2 frames (a dragged video window), else after 5 quiet frames (was 15).
+- **Demo sources for testing:** `--demo drag` (fast, then 1 px/frame drag, then still) is never taken for video. `--demo dragvideo` (a video window held still, then dragged) enters video when still, leaves within 2 frames of a drag, and re-enters when still.
+- `--video-debug` prints the detector's state every 20 frames.
+- **Host retries on EHOSTUNREACH for 15 s.** The first launch after each rebuild was briefly refused Local Network access by macOS.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

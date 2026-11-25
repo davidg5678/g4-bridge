@@ -255,6 +255,26 @@ static void render_demo(const char *demo, uint32_t f) {
         draw_counter(f);
         return;
     }
+    if (!strcmp(demo, "drag") || !strcmp(demo, "dragvideo")) {
+        /* A 640x420 "window" over the editor frame. drag: a still picture dragged fast
+           (8 px/frame, bouncing) for 5 s, slowly (1 px/frame) for 3 s, then left alone for
+           2 s; it should never be taken for video. dragvideo: the window plays video (a pan)
+           throughout, held still for 4 s then dragged for 2 s; video mode should end while
+           it moves and come back when it stops. */
+        memcpy(cur, base_code, n * 2);
+        const int ww = 640, wh = 420;
+        int video = demo[4] == 'v', cyc = video ? 360 : 600, k = (int)(f % cyc), mx;
+        if (video) mx = k < 240 ? 0 : (k - 240) * 6;                 /* still, then dragged */
+        else mx = k < 300 ? k * 8 : k < 480 ? 300 * 8 + (k - 300) : 300 * 8 + 180;
+        int span = FB_W - ww, wx = mx % (2 * span); if (wx > span) wx = 2 * span - wx;
+        int wy = 150 + (int)((mx / 3) % 200);
+        int off = video ? (int)(f * 4) % (FB_W - ww) : 0;
+        fill_rect(wx, wy - 22, ww, 22, rgb565be(200, 200, 205));       /* title bar */
+        for (int y = 0; y < wh && wy + y < FB_H; y++)
+            memcpy(cur + (wy + y) * FB_W + wx, base_photo + (y + 200) * FB_W + off, ww * 2);
+        draw_counter(f);
+        return;
+    }
     memcpy(cur, base_code, n * 2);
     if (!strcmp(demo, "input")) { draw_input_overlay(); return; }
     if (!strcmp(demo, "ui")) {
@@ -456,10 +476,22 @@ static void send_raw(const void *buf, size_t len) {
     double t = now_us();
     if (next_send_t < t - 2000) next_send_t = t - 2000;      /* don't bank more than 2 ms of burst */
     next_send_t += (len + 28 + 20 * (len / 1480)) * 8.0 / rate_bps * 1e6;   /* + IP header per fragment */
+    static double unreachable_since;
     while (sendto(sock, buf, len, 0, (struct sockaddr *)&dest, sizeof dest) < 0) {
+        if (errno == EHOSTUNREACH) {   /* right after a rebuild macOS briefly refuses Local Network: wait it out */
+            double tn = now_us();
+            if (!unreachable_since) { unreachable_since = tn; printf("sendto: no route to host yet; retrying for up to 15 s\n"); }
+            if (tn - unreachable_since > 15e6) {
+                perror("sendto");
+                fprintf(stderr, "If this is 'No route to host', allow G4Bridge under System Settings > Privacy & Security > Local Network.\n");
+                exit(1);
+            }
+            usleep(100000); continue;
+        }
         if (errno != ENOBUFS && errno != EAGAIN) { perror("sendto"); exit(1); }
         usleep(200);
     }
+    if (unreachable_since) { printf("sendto: host reachable again after %.1f s\n", (now_us() - unreachable_since) / 1e6); unreachable_since = 0; }
     stat_bytes += len;
 }
 
@@ -500,7 +532,7 @@ static void send_copies(const CopyOp *ops, int n) {
 
 /* ---------------- video rectangle (PKT_VIDEO) ---------------- */
 #define VSCALE 7                        /* model scale of tiles the video covers (host only) */
-static int use_video = 1, video_fps = 60, video_pixels = 0;   /* --video-pixels: picture budget override */
+static int use_video = 1, video_fps = 60, video_pixels = 0, video_debug = 0;   /* --video-pixels: picture budget override */
 static double video_quality = 0.5;      /* ImageIO scale: 0.5 is about JPEG quality 78 */
 static struct { int active, x0, y0, x1, y1;          /* detected region, in tiles (inclusive) */
                 int px, py, pw, ph; } vr;              /* pixel-exact rectangle inside it */
@@ -529,6 +561,39 @@ static int tile_differs_outside(const uint16_t *a, const uint16_t *b, int i) {
     }
     return 0;
 }
+/* Changed-pixel bounds this frame inside a watched box of tiles (the candidate region, or the
+   active one plus a tile around it). Video changes inside a fixed rectangle; a dragged
+   window's changed area moves, both edges at once. Computed before prev is overwritten. */
+static int watch_x0 = 1, watch_y0 = 1, watch_x1 = 0, watch_y1 = 0;   /* tiles; empty when x1 < x0 */
+static int fb_valid, fb_x0, fb_y0, fb_x1, fb_y1;                      /* pixels, inclusive */
+/* Edges come from how many pixels changed per column and per row: columns/rows with under a
+   quarter of the busiest one's count are ignored, so a clock, a frame counter or the pointer
+   moving next to a video doesn't shift them; only the large changing area counts. */
+static void video_frame_bounds(void) {
+    static int colcnt[FB_W], rowcnt[FB_H];
+    fb_valid = 0;
+    if (watch_x1 < watch_x0) return;
+    int X0 = watch_x0 * TILE, Y0 = watch_y0 * TILE;
+    int X1 = (watch_x1 + 1) * TILE < FB_W ? (watch_x1 + 1) * TILE : FB_W, Y1 = (watch_y1 + 1) * TILE < FB_H ? (watch_y1 + 1) * TILE : FB_H;
+    memset(colcnt + X0, 0, (X1 - X0) * sizeof colcnt[0]);
+    int maxr = 0, maxc = 0;
+    for (int y = Y0; y < Y1; y++) {
+        const uint16_t *a = cur + y * FB_W, *b = prev + y * FB_W;
+        rowcnt[y] = 0;
+        if (!memcmp(a + X0, b + X0, (X1 - X0) * 2)) continue;
+        int c = 0;
+        for (int x = X0; x < X1; x++) if (a[x] != b[x]) { colcnt[x]++; c++; }
+        rowcnt[y] = c; if (c > maxr) maxr = c;
+    }
+    for (int x = X0; x < X1; x++) if (colcnt[x] > maxc) maxc = colcnt[x];
+    if (maxc < 16 || maxr < 16) return;
+    int x0 = X0, x1 = X1 - 1, y0 = Y0, y1 = Y1 - 1;
+    while (colcnt[x0] * 4 < maxc) x0++;
+    while (colcnt[x1] * 4 < maxc) x1--;
+    while (rowcnt[y0] * 4 < maxr) y0++;
+    while (rowcnt[y1] * 4 < maxr) y1--;
+    fb_valid = 1; fb_x0 = x0; fb_x1 = x1; fb_y0 = y0; fb_y1 = y1;
+}
 /* Called before prev is overwritten: grow the changed-pixel bounds inside the region. */
 static void video_track_pixels(void) {
     if (!vr.active) return;
@@ -546,26 +611,55 @@ static void video_track_pixels(void) {
 }
 
 /* Find a region that keeps moving: the bounding box of tiles that changed in each of the
-   last 5 frames and weren't part of a scroll in the last second, at least 12 tiles filling
-   half the box, the same box (+-1 tile) for 3 frames: ~0.13 s. (Once a region is video, scroll
+   last 5 frames and weren't part of a scroll in the last second, at least 24 tiles filling
+   half the box, the same box (+-1 tile) for 6 frames in which the changed area's edges
+   stay within 3 px of where they were: ~0.18 s. A dragged window fails the last test (its
+   changed area moves every frame); so does a 1 px/frame drag, cumulatively. While video is active,
+   if both opposite edges of the changed area move for 2 frames (the video window is being
+   dragged), video ends at once and the drag gets the normal tile treatment. (Once a region is video, scroll
    copies stop inside it, so a scrolling panel taken for video would stay video: hence the
    long scroll memory.) It ends when under a fifth of its tiles changed in the
    last two frames for 15 frames. A dragged window never holds still long enough to qualify.
    Inside the box, the picture is trimmed to the pixels that actually change (accumulated
    over 15 frames, then every 30; it grows at once when they spread). */
 static void video_detect(void) {
-    static int cx0, cy0, cx1, cy1, cand_frames, quiet;
-    int x0 = TILES_X, y0 = TILES_Y, x1 = -1, y1 = -1, n = 0;
-    for (int i = 0; i < N_TILES; i++)
-        if (!scrolled_recently[i] && (motion_bits[i] & 0x1F) == 0x1F) {
-            int tx = i % TILES_X, ty = i / TILES_X; n++;
-            if (tx < x0) x0 = tx; if (tx > x1) x1 = tx; if (ty < y0) y0 = ty; if (ty > y1) y1 = ty;
+    static int cx0, cy0, cx1, cy1, cand_frames, quiet, rx0, ry0, rx1, ry1, have_ref, moved;
+    /* The largest 8-connected cluster of candidate tiles, so a clock or counter changing
+       elsewhere on the screen doesn't merge into the box. */
+    static uint8_t cand[N_TILES]; static int comp[N_TILES], stack[N_TILES];
+    for (int i = 0; i < N_TILES; i++) { cand[i] = !scrolled_recently[i] && (motion_bits[i] & 0x1F) == 0x1F; comp[i] = 0; }
+    int x0 = TILES_X, y0 = TILES_Y, x1 = -1, y1 = -1, n = 0, ncomp = 0;
+    for (int i = 0; i < N_TILES; i++) {
+        if (!cand[i] || comp[i]) continue;
+        int sp = 0, cnt = 0, bx0 = TILES_X, by0 = TILES_Y, bx1 = -1, by1 = -1;
+        comp[i] = ++ncomp; stack[sp++] = i;
+        while (sp) {
+            int j = stack[--sp], tx = j % TILES_X, ty = j / TILES_X; cnt++;
+            if (tx < bx0) bx0 = tx; if (tx > bx1) bx1 = tx; if (ty < by0) by0 = ty; if (ty > by1) by1 = ty;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                int ux = tx + dx, uy = ty + dy;
+                if (ux < 0 || uy < 0 || ux >= TILES_X || uy >= TILES_Y) continue;
+                int k = uy * TILES_X + ux;
+                if (cand[k] && !comp[k]) { comp[k] = ncomp; stack[sp++] = k; }
+            }
         }
-    int valid = n >= 12 && n * 2 >= (x1 - x0 + 1) * (y1 - y0 + 1);
-    if (valid && abs(x0 - cx0) <= 1 && abs(y0 - cy0) <= 1 && abs(x1 - cx1) <= 1 && abs(y1 - cy1) <= 1) cand_frames++;
-    else if (valid) { cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1; cand_frames = 1; }
-    else cand_frames = 0;
-    if (cand_frames >= 3 && (!vr.active || cx0 != vr.x0 || cy0 != vr.y0 || cx1 != vr.x1 || cy1 != vr.y1)) {
+        if (cnt > n) { n = cnt; x0 = bx0; y0 = by0; x1 = bx1; y1 = by1; }
+    }
+    int valid = n >= 24 && n * 2 >= (x1 - x0 + 1) * (y1 - y0 + 1);   /* >= 24 tiles: a counter or spinner never qualifies */
+    if (video_debug && cur_frame % 20 == 0)
+        printf("vdbg f%u n=%d box %d,%d-%d,%d valid=%d cand=%d fb=%d %d,%d-%d,%d ref=%d %d,%d-%d,%d\n", cur_frame, n, x0, y0, x1, y1,
+               valid, cand_frames, fb_valid, fb_x0, fb_y0, fb_x1, fb_y1, have_ref, rx0, ry0, rx1, ry1);
+    int same_box = valid && abs(x0 - cx0) <= 1 && abs(y0 - cy0) <= 1 && abs(x1 - cx1) <= 1 && abs(y1 - cy1) <= 1;
+    if (same_box && fb_valid && have_ref &&
+        (abs(fb_x0 - rx0) > 3 || abs(fb_x1 - rx1) > 3 || abs(fb_y0 - ry0) > 3 || abs(fb_y1 - ry1) > 3))
+        same_box = 0;                                /* the changed area moved: not video */
+    if (same_box) { if (fb_valid) cand_frames++; }   /* a frame where nothing changed doesn't count */
+    else if (valid) { cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1; cand_frames = 1; have_ref = 0; }
+    else { cand_frames = 0; have_ref = 0; }
+    if (cand_frames && !have_ref && fb_valid) {      /* bounds measured in the box being watched */
+        rx0 = fb_x0; ry0 = fb_y0; rx1 = fb_x1; ry1 = fb_y1; have_ref = 1;
+    }
+    if (cand_frames >= 6 && (!vr.active || cx0 != vr.x0 || cy0 != vr.y0 || cx1 != vr.x1 || cy1 != vr.y1)) {
         if (!vr.active) printf("video: region %d,%d %dx%d tiles\n", cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
         vr.active = 1; vr.x0 = cx0; vr.y0 = cy0; vr.x1 = cx1; vr.y1 = cy1; quiet = 0;
         vr.px = cx0 * TILE; vr.py = cy0 * TILE;                       /* whole box until trimmed */
@@ -595,8 +689,24 @@ static void video_detect(void) {
         for (int ty = vr.y0; ty <= vr.y1; ty++)
             for (int tx = vr.x0; tx <= vr.x1; tx++) { total++; moving += (motion_bits[ty * TILES_X + tx] & 3) != 0; }
         quiet = moving * 5 < total ? quiet + 1 : 0;
-        if (quiet >= 15) { vr.active = 0; vr.pw = vr.ph = 0; printf("video: stopped\n"); }
+        if (quiet >= 5) { vr.active = 0; vr.pw = vr.ph = 0; printf("video: stopped\n"); }
     }
+    if (vr.active && fb_valid) {                     /* being dragged? both opposite edges move */
+        int dl = fb_x0 - vr.px, dr = fb_x1 + 1 - (vr.px + vr.pw), dt = fb_y0 - vr.py, db = fb_y1 + 1 - (vr.py + vr.ph);
+        int h_move = abs(dl) > 4 && abs(dr) > 4 && (dl > 0) == (dr > 0);
+        int v_move = abs(dt) > 4 && abs(db) > 4 && (dt > 0) == (db > 0);
+        moved = h_move || v_move ? moved + 1 : 0;
+        if (moved >= 2) { vr.active = 0; vr.pw = vr.ph = 0; moved = 0; cand_frames = 0; have_ref = 0; printf("video: stopped (moved)\n"); }
+    }
+    /* what to measure next frame */
+    if (vr.active) {
+        watch_x0 = vr.x0 > 0 ? vr.x0 - 1 : 0; watch_y0 = vr.y0 > 0 ? vr.y0 - 1 : 0;
+        watch_x1 = vr.x1 < TILES_X - 1 ? vr.x1 + 1 : vr.x1; watch_y1 = vr.y1 < TILES_Y - 1 ? vr.y1 + 1 : vr.y1;
+    } else if (cand_frames) {                        /* with a margin, so a moving edge is visible */
+        watch_x0 = cx0 > 2 ? cx0 - 2 : 0; watch_y0 = cy0 > 2 ? cy0 - 2 : 0;
+        watch_x1 = cx1 + 2 < TILES_X ? cx1 + 2 : TILES_X - 1; watch_y1 = cy1 + 2 < TILES_Y ? cy1 + 2 : TILES_Y - 1;
+    }
+    else { watch_x0 = 1; watch_x1 = 0; }
 }
 
 /* One downscaled JPEG of the rectangle: the smallest integer reduction that fits the iMac's
@@ -888,7 +998,7 @@ static void *frame_loop(void *arg) {
         }
         /* motion history vs the previous rendered frame */
         for (int i = 0; i < N_TILES; i++) motion_bits[i] = (uint8_t)((motion_bits[i] << 1) | tile_differs(cur, prev, i));
-        if (use_video) video_track_pixels();
+        if (use_video) { video_track_pixels(); video_frame_bounds(); }
         memcpy(prev, cur, FB_W * FB_H * 2);
 
         /* 3. scroll detection against the model */
@@ -1038,6 +1148,7 @@ int main(int argc, char **argv) {
             i++; continue; }
         if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
         if (!strcmp(a, "--no-video")) { use_video = 0; continue; }
+        if (!strcmp(a, "--video-debug")) { video_debug = 1; continue; }
         if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 30 : 60; i++; continue; }
         if (!strcmp(a, "--video-quality") && v) { video_quality = atof(v); i++; continue; }
         if (!strcmp(a, "--video-pixels") && v) { video_pixels = atoi(v); i++; continue; }
@@ -1098,7 +1209,9 @@ int main(int argc, char **argv) {
            use_flow ? "on" : "off", inflight, use_scale ? "on" : "off", use_copy ? "on" : "off");
 
     PktHdr probe = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_STATS, 0, 0, 0 };   /* client ignores it */
-    if (sendto(sock, &probe, sizeof probe, 0, (struct sockaddr *)&dest, sizeof dest) < 0) {
+    for (int tries = 0; sendto(sock, &probe, sizeof probe, 0, (struct sockaddr *)&dest, sizeof dest) < 0; tries++) {
+        /* After a rebuild, macOS refuses Local Network for a moment (EHOSTUNREACH); wait it out. */
+        if (errno == EHOSTUNREACH && tries < 150) { if (!tries) printf("no route to host yet; retrying for up to 15 s\n"); usleep(100000); continue; }
         perror("sendto"); fprintf(stderr, "If this is 'No route to host', allow G4Bridge under System Settings > "
                                           "Privacy & Security > Local Network.\n");
         return 2;
