@@ -26,7 +26,7 @@ history and every measurement; **bench/RESULTS.md** has the iMac benchmarks.
   benchmarks (they asked for that) and tell them.
 - Don't claim a visual artifact is fixed from logs or snapshots; ask them to look.
 - Research prior art before building infrastructure, and report results honestly, failures included.
-- Commit with the Co-Authored-By trailer. There's no git remote.
+- Commit with the Co-Authored-By trailer. Remote: private GitHub repo `origin` (`main`). Keep personal details (names, emails, home paths, usernames) out of the repo; history was scrubbed before the first push.
 
 ## Access
 - `ssh imac` (192.168.2.3, direct cable, OpenSSH 5.2, RSA key). The iMac stays offline.

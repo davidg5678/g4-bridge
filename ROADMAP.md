@@ -60,9 +60,8 @@ and ScreenCaptureKit's capture aren't included, and the jitter buffer can add up
 
 ## Housekeeping
 
-### 9. Off-machine backup (S, the user's decision)
-The repo has no remote: all the work exists only on the MacBook. A private GitHub repository would
-protect it. That sends the code off this machine, so it's the user's call.
+### 9. Off-machine backup: done 2026-11-25
+Pushed to a private GitHub repository (`origin`). History was checked for personal details first.
 
 ### 10. Automated regression test (S–M)
 `make test`: run the demo suite (`video`, `drag`, `dragvideo`, the scrolling test window) and check:
