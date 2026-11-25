@@ -23,6 +23,23 @@ typedef enum { VIDEO_SMOOTH, VIDEO_SHARP, VIDEO_OFF } VideoMode;
 
 static NSString *repo(void) { return @REPO_DIR; }
 
+/* build/logs/menu.log: what the app did, and the output of the commands it ran. */
+static NSFileHandle *menuLog(void) {
+    static NSFileHandle *h;
+    if (!h) {
+        NSString *p = [repo() stringByAppendingPathComponent:@"build/logs/menu.log"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:p]) [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
+        h = [NSFileHandle fileHandleForWritingAtPath:p]; [h seekToEndOfFile];
+    }
+    return h;
+}
+static void mlog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *m = [[NSString alloc] initWithFormat:fmt arguments:ap]; va_end(ap);
+    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"HH:mm:ss";
+    [menuLog() writeData:[[NSString stringWithFormat:@"%@ %@\n", [f stringFromDate:[NSDate date]], m] dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
 static NSString *tailOf(NSString *path, NSUInteger bytes) {
     NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
     if (!h) return nil;
@@ -125,13 +142,14 @@ static BOOL hostRunning(void) {
     t.launchPath = @"/bin/zsh";
     t.arguments = @[ @"-lc", cmd ];
     t.currentDirectoryPath = repo();
-    t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    t.standardOutput = menuLog();
+    t.standardError = menuLog();
     return t;
 }
 
 - (void)toggle:(id)sender {
     BOOL ours = self.task && self.task.isRunning;
+    mlog(@"toggle: ours=%d hostRunning=%d", ours, hostRunning());
     if (ours || hostRunning()) {
         self.stopping = YES;
         if (ours) [self.task terminate];                        /* the script's trap stops the host */
@@ -139,7 +157,8 @@ static BOOL hostRunning(void) {
     } else {
         NSString *args = self.video == VIDEO_SHARP ? @"--video-fps 30" : self.video == VIDEO_OFF ? @"--no-video" : @"";
         self.task = [self shell:[NSString stringWithFormat:@"HOST_ARGS='%@' exec tools/run-screen.sh", args]];
-        [self.task launch];
+        @try { [self.task launch]; mlog(@"started run-screen.sh (pid %d, HOST_ARGS '%@')", self.task.processIdentifier, args); }
+        @catch (NSException *e) { mlog(@"could not start: %@", e.reason); }
     }
     [self refresh];
 }
@@ -178,6 +197,11 @@ int main(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         Bridge *b = [Bridge new];
         [b setup];
+        mlog(@"menu app started");
+        signal(SIGUSR1, SIG_IGN);                 /* kill -USR1 <pid> = click Start/Stop (for testing) */
+        dispatch_source_t sig = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sig, ^{ [b toggle:nil]; });
+        dispatch_resume(sig);
         [NSApp run];
     }
     return 0;
