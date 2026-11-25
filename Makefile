@@ -38,7 +38,7 @@ build/ppc/netbench: bench/netbench.c bench/common.h | build/ppc
 # ---- Milestone 1: client (iMac) and host (Mac) ----
 build/ppc/client: client/client.c proto/bridge_proto.h build/ppc/lz4.o build/ljt/libturbojpeg.a | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -Iproto -Ithird_party/libjpeg-turbo/src -Ibuild/ljt -o $@ $< build/ppc/lz4.o build/ljt/libturbojpeg.a \
-	  -framework OpenGL -framework ApplicationServices
+	  -framework OpenGL -framework ApplicationServices -framework AudioToolbox
 
 # libjpeg-turbo for the iMac (AltiVec SIMD), built with CMake: third_party/libjpeg-turbo
 LJT := build/ljt

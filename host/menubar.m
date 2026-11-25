@@ -16,7 +16,7 @@ typedef enum { VIDEO_SMOOTH, VIDEO_SHARP, VIDEO_OFF } VideoMode;
 @interface Bridge : NSObject <NSMenuDelegate>
 @property (strong) NSStatusItem *item;
 @property (strong) NSTask *task, *dashboard;
-@property (strong) NSMenuItem *status, *detail, *startStop, *videoSmooth, *videoSharp, *videoOff;
+@property (strong) NSMenuItem *status, *detail, *startStop, *videoSmooth, *videoSharp, *videoOff, *audioItem;
 @property VideoMode video;
 @property BOOL stopping;
 @end
@@ -81,6 +81,7 @@ static BOOL hostRunning(void) {
     self.videoOff = [self add:vm title:@"Off: always use tiles" action:@selector(pickVideo:) key:nil];
     NSMenuItem *note = [[NSMenuItem alloc] initWithTitle:@"Takes effect on the next start" action:nil keyEquivalent:@""];
     note.enabled = NO; [vm addItem:[NSMenuItem separatorItem]]; [vm addItem:note];
+    self.audioItem = [self add:m title:@"Send Mac Audio to the iMac" action:@selector(toggleAudio:) key:nil];
     [m addItem:[NSMenuItem separatorItem]];
     [self add:m title:@"Open Dashboard" action:@selector(openDashboard:) key:@"d"];
     [self add:m title:@"Show Logs" action:@selector(showLogs:) key:nil];
@@ -106,6 +107,7 @@ static BOOL hostRunning(void) {
     self.videoSmooth.state = self.video == VIDEO_SMOOTH ? NSControlStateValueOn : NSControlStateValueOff;
     self.videoSharp.state = self.video == VIDEO_SHARP ? NSControlStateValueOn : NSControlStateValueOff;
     self.videoOff.state = self.video == VIDEO_OFF ? NSControlStateValueOn : NSControlStateValueOff;
+    self.audioItem.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"noAudio"] ? NSControlStateValueOff : NSControlStateValueOn;
     if (!running) {
         self.status.title = self.stopping ? @"Stopping… (the iMac lets go within ~10 s)" : @"Stopped";
         if (!ours) self.stopping = NO;
@@ -156,10 +158,17 @@ static BOOL hostRunning(void) {
         else [[self shell:@"pkill -f G4Bridge.app/Contents/MacOS/G4Bridge"] launch];
     } else {
         NSString *args = self.video == VIDEO_SHARP ? @"--video-fps 30" : self.video == VIDEO_OFF ? @"--no-video" : @"";
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"noAudio"]) args = [args stringByAppendingString:@" --no-audio"];
         self.task = [self shell:[NSString stringWithFormat:@"HOST_ARGS='%@' exec tools/run-screen.sh", args]];
         @try { [self.task launch]; mlog(@"started run-screen.sh (pid %d, HOST_ARGS '%@')", self.task.processIdentifier, args); }
         @catch (NSException *e) { mlog(@"could not start: %@", e.reason); }
     }
+    [self refresh];
+}
+
+- (void)toggleAudio:(id)sender {          /* takes effect on the next start */
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:![d boolForKey:@"noAudio"] forKey:@"noAudio"];
     [self refresh];
 }
 

@@ -4,7 +4,7 @@ Start with **README.md** (what it is, setup, use, how it works, options). **PLAN
 history and every measurement; **bench/RESULTS.md** has the iMac benchmarks.
 
 ## State
-- **`main` has all the work** (protocol v7). Day to day:
+- **`main` has all the work** (protocol v8, with sound). Day to day:
   - the menu-bar app (`build/host/G4BridgeMenu.app`)
   - or `tools/run-screen.sh`
   - with `python3 tools/dashboard.py` for live charts

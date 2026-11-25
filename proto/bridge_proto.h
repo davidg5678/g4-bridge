@@ -45,7 +45,7 @@
 #include <stdint.h>
 
 #define BRIDGE_MAGIC        0x4734u   /* "G4" */
-#define BRIDGE_VERSION      7         /* 7: 2D copies (dx); 6: PKT_VIDEO; 5: rolling verify; 4: input; 3: scaled tiles, copies */
+#define BRIDGE_VERSION      8         /* 8: PKT_AUDIO; 7: 2D copies (dx); 6: PKT_VIDEO; 5: rolling verify; 4: input; 3: copies */
 #define BRIDGE_PORT_CLIENT  47100
 #define BRIDGE_PORT_HOST    47101
 
@@ -65,7 +65,7 @@
 #define MAX_DATAGRAM 8872
 
 enum { PKT_TILES = 1, PKT_FRAME_END = 2, PKT_STATS = 3, PKT_COPY = 4, PKT_FEEDBACK = 5, PKT_INPUT = 6,
-       PKT_VERIFY = 7, PKT_VIDEO = 8 };
+       PKT_VERIFY = 7, PKT_VIDEO = 8, PKT_AUDIO = 9 };
 /* PKT_VERIFY (client -> host, every frame): PktHdr (frame = the frame just applied,
    n_chunks = count) + count VerifyEntry: the FNV-1a checksum of one 64x64 tile slot and its
    scale, for the tiles with idx % VERIFY_EVERY == frame % VERIFY_EVERY. So every tile is
@@ -149,6 +149,19 @@ typedef struct {
     uint16_t len;                /* bytes following this header */
 } VideoHdr;                      /* 22 bytes */
 #define VIDEO_MAX_BYTES (512 * 1024)
+
+/* PKT_AUDIO: the Mac's system audio, uncompressed (48 kHz stereo 16-bit = 0.19 MB/s, under 2%
+   of the link). PktHdr (frame = the video frame being built, n_chunks = 1) + AudioHdr + frames
+   x channels big-endian int16 samples, interleaved. pos counts sample frames since the stream
+   started, so the iMac can place each packet, fill gaps with silence, and keep its own clock. */
+typedef struct {
+    uint32_t pos;                /* index of the first sample frame */
+    uint16_t frames;             /* sample frames in this packet */
+    uint8_t  channels;           /* 2 */
+    uint8_t  rate_khz;           /* 48 */
+} AudioHdr;                      /* 8 bytes */
+#define AUDIO_RATE 48000
+#define AUDIO_MAX_FRAMES 1024    /* per packet: 4 KB at stereo 16-bit */
 #define VIDEO_MAX_W FB_W
 #define VIDEO_MAX_H FB_H
 

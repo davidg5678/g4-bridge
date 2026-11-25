@@ -1011,6 +1011,51 @@ static int detect_moves(CopyOp *ops, int max_ops) {
     return n;
 }
 
+/* ---------------- audio (PKT_AUDIO) ----------------
+   ScreenCaptureKit's system audio (all of the Mac's sound, minus G4Bridge's own) arrives on its
+   own queue; each buffer becomes 16-bit big-endian stereo packets sent straight away on the
+   same socket (0.19 MB/s, so no pacing). --audio-tone sends a quiet 440 Hz test tone instead.
+   --no-audio turns sound off. The level is reported once a second (dBFS), which shows whether
+   anything is being captured, e.g. while the Mac's own output is muted. */
+static int audio_on = 1, audio_tone = 0;
+static uint32_t audio_pos;                               /* sample frames sent so far */
+static volatile uint32_t ast_packets, ast_frames;
+static volatile float ast_peak; static volatile double ast_sumsq;
+static void audio_send(const float *l, const float *r, int stride, int frames) {
+    static uint8_t pkt[sizeof(PktHdr) + sizeof(AudioHdr) + AUDIO_MAX_FRAMES * 4];
+    while (frames > 0) {
+        int n = frames < AUDIO_MAX_FRAMES ? frames : AUDIO_MAX_FRAMES;
+        PktHdr ph = { htons(BRIDGE_MAGIC), BRIDGE_VERSION, PKT_AUDIO, htonl(cur_frame), 0, htons(1) };
+        AudioHdr ah = { htonl(audio_pos), htons((uint16_t)n), 2, 48 };
+        memcpy(pkt, &ph, sizeof ph); memcpy(pkt + sizeof ph, &ah, sizeof ah);
+        int16_t *o = (int16_t *)(pkt + sizeof ph + sizeof ah);
+        float peak = 0; double ss = 0;
+        for (int k = 0; k < n; k++) {
+            float a = l[k * stride], b = r[k * stride];
+            float pa = fabsf(a) > fabsf(b) ? fabsf(a) : fabsf(b); if (pa > peak) peak = pa;
+            ss += (double)a * a + (double)b * b;
+            int ia = (int)lrintf(a * 32767.0f), ib = (int)lrintf(b * 32767.0f);
+            ia = ia > 32767 ? 32767 : ia < -32768 ? -32768 : ia; ib = ib > 32767 ? 32767 : ib < -32768 ? -32768 : ib;
+            o[2 * k] = (int16_t)htons((uint16_t)ia); o[2 * k + 1] = (int16_t)htons((uint16_t)ib);
+        }
+        sendto(sock, pkt, sizeof ph + sizeof ah + n * 4, 0, (struct sockaddr *)&dest, sizeof dest);
+        audio_pos += (uint32_t)n; ast_packets++; ast_frames += (uint32_t)n;
+        if (peak > ast_peak) ast_peak = peak;
+        ast_sumsq += ss;
+        l += n * stride; r += n * stride; frames -= n;
+    }
+}
+static void *tone_thread(void *arg) {                    /* --audio-tone: 440 Hz at -30 dBFS, 20 ms packets */
+    (void)arg;
+    static float buf[960 * 2]; double ph = 0, next = now_us();
+    for (;;) {
+        for (int k = 0; k < 960; k++) { buf[2 * k] = buf[2 * k + 1] = (float)(0.0316 * sin(ph)); ph += 2 * M_PI * 440 / AUDIO_RATE; }
+        audio_send(buf, buf + 1, 2, 960);
+        next += 20000; double d = next - now_us(); if (d > 0) usleep((useconds_t)d);
+    }
+    return NULL;
+}
+
 static void *frame_loop(void *arg) {
     (void)arg;
     static uint8_t enc[TILE_MAX_BYTES + TILE_MAX_BYTES / 255 + 64];
@@ -1232,6 +1277,13 @@ static void *frame_loop(void *arg) {
             if (mst_ops) printf("      moved windows: %u tiles copied in %u ops over %u frames (last vector %d,%d)\n",
                                 mst_tiles, mst_ops, mst_frames, move_prev_dx, move_prev_dy);
             mst_tiles = mst_ops = mst_frames = 0;
+            if (ast_packets) {
+                double rms = ast_frames ? sqrt(ast_sumsq / (2.0 * ast_frames)) : 0;
+                printf("      audio: %u packets/s, %u frames/s, level peak %.0f dBFS, rms %.0f dBFS%s\n", ast_packets, ast_frames,
+                       ast_peak > 0 ? 20 * log10(ast_peak) : -120.0, rms > 0 ? 20 * log10(rms) : -120.0,
+                       ast_peak == 0 ? " (silence)" : "");
+            }
+            ast_packets = ast_frames = 0; ast_peak = 0; ast_sumsq = 0;
             if (vst_frames) printf("      video: %u frames/s, %ux%u sent as %ux%u JPEG, %.1f KB/frame\n",
                                    vst_frames, vst_w, vst_h, vst_jw, vst_jh, vst_bytes / 1024.0 / vst_frames);
             vst_frames = vst_bytes = 0;
@@ -1268,6 +1320,8 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
         if (!strcmp(a, "--no-video")) { use_video = 0; continue; }
         if (!strcmp(a, "--no-moves")) { moves_on = 0; continue; }
+        if (!strcmp(a, "--no-audio")) { audio_on = 0; continue; }
+        if (!strcmp(a, "--audio-tone")) { audio_tone = 1; continue; }
         if (!strcmp(a, "--video-debug")) { video_debug = 1; continue; }
         if (!strcmp(a, "--video-fps") && v) { video_fps = atoi(v) <= 30 ? 30 : 60; i++; continue; }
         if (!strcmp(a, "--video-quality") && v) { video_quality = atof(v); i++; continue; }
@@ -1368,14 +1422,17 @@ int main(int argc, char **argv) {
         int bw, bh; vdisplay_backing_size(&bw, &bh);
         /* Without --inject this Mac's own mouse drives the virtual display, so its pointer
            is drawn into the frames; with --inject the iMac's local cursor is the pointer. */
+        if (audio_on && !audio_tone) capture_set_audio(audio_send);
         if (capture_start(vid, bw, bh, FB_W, FB_H, (int)fps, &aa, !inject)) return 4;
         printf("capturing %dx%d -> %dx%d\n", bw, bh, FB_W, FB_H);
         printf("capturing the virtual display\n");
         pthread_t t;
+        if (audio_on && audio_tone) { pthread_t at; pthread_create(&at, NULL, tone_thread, NULL); }
         pthread_create(&t, NULL, frame_loop, NULL);
         app_run();
         return 0;
     }
+    if (audio_on && audio_tone) { pthread_t at; pthread_create(&at, NULL, tone_thread, NULL); }
     frame_loop(NULL);
     return 0;
 }

@@ -37,6 +37,11 @@ void test_window_open(uint32_t display_id, int take_focus);
    the frames (when the iMac isn't the input device, that's how you see where it is). */
 int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, const AAConfig *aa, int show_cursor);
 
+/* System audio: call before capture_start. cb gets each captured buffer as float samples:
+   left and right pointers with a stride (in floats) between consecutive samples. */
+typedef void (*capture_audio_fn)(const float *l, const float *r, int stride, int frames);
+void capture_set_audio(capture_audio_fn cb);
+
 /* New pipeline settings; the newest captured frame is re-rendered right away. */
 void capture_set_aa(const AAConfig *c);
 

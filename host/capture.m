@@ -239,11 +239,39 @@ double capture_process_ms(void) {            /* average pipeline time since the 
     return r;
 }
 
+static capture_audio_fn audio_cb;
+void capture_set_audio(capture_audio_fn cb) { audio_cb = cb; }
+
+/* System audio (float, usually non-interleaved stereo) -> audio_cb. */
+static void handle_audio(CMSampleBufferRef sb) {
+    if (!audio_cb) return;
+    CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+    const AudioStreamBasicDescription *asbd = fd ? CMAudioFormatDescriptionGetStreamBasicDescription(fd) : NULL;
+    if (!asbd || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat) || asbd->mBitsPerChannel != 32) return;
+    size_t need = 0;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, &need, NULL, 0, NULL, NULL, 0, NULL) != noErr || !need) return;
+    AudioBufferList *abl = malloc(need);
+    CMBlockBufferRef bb = NULL;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, NULL, abl, need, NULL, NULL,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &bb) == noErr) {
+        int frames = (int)CMSampleBufferGetNumSamples(sb);
+        if (abl->mNumberBuffers >= 2)                 /* planar: one buffer per channel */
+            audio_cb(abl->mBuffers[0].mData, abl->mBuffers[1].mData, 1, frames);
+        else if (abl->mNumberBuffers == 1) {           /* interleaved (or mono) */
+            const float *p = abl->mBuffers[0].mData; int ch = (int)abl->mBuffers[0].mNumberChannels;
+            audio_cb(p, ch > 1 ? p + 1 : p, ch > 0 ? ch : 1, frames);
+        }
+    }
+    if (bb) CFRelease(bb);
+    free(abl);
+}
+
 @interface CaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation CaptureOutput
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
     (void)stream;
+    if (type == SCStreamOutputTypeAudio && CMSampleBufferIsValid(sb)) { handle_audio(sb); return; }
     if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sb)) return;
     CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     if (att && CFArrayGetCount(att)) {
@@ -298,6 +326,9 @@ int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, co
     cfg.queueDepth = 5;                                 /* one buffer is kept for re-rendering */
     cfg.showsCursor = show_cursor ? YES : NO;           /* off when the iMac drives input (it draws its own) */
     cfg.colorSpaceName = kCGColorSpaceSRGB;
+    if (audio_cb) {                                     /* all of the Mac's audio, minus G4Bridge's own */
+        cfg.capturesAudio = YES; cfg.sampleRate = 48000; cfg.channelCount = 2; cfg.excludesCurrentProcessAudio = YES;
+    }
     output = [[CaptureOutput alloc] init];
     stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
     NSError *addErr = nil;
@@ -306,6 +337,9 @@ int capture_start(uint32_t display_id, int w, int h, int ow, int oh, int fps, co
     if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr]) {
         fprintf(stderr, "addStreamOutput: %s\n", addErr.localizedDescription.UTF8String); return -1;
     }
+    if (audio_cb && ![stream addStreamOutput:output type:SCStreamOutputTypeAudio
+                          sampleHandlerQueue:dispatch_queue_create("g4bridge.audio", DISPATCH_QUEUE_SERIAL) error:&addErr])
+        fprintf(stderr, "audio capture unavailable: %s (continuing without sound)\n", addErr.localizedDescription.UTF8String);
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSString *startErr = nil;
     [stream startCaptureWithCompletionHandler:^(NSError *e) {

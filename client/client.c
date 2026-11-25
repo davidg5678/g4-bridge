@@ -49,6 +49,7 @@
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <ApplicationServices/ApplicationServices.h>
+#include <AudioToolbox/AudioToolbox.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
@@ -617,6 +618,87 @@ static void *video_thread(void *arg) {
     return NULL;
 }
 
+/* ---------------- audio (PKT_AUDIO) ----------------
+   The Mac's sound, 48 kHz stereo 16-bit (big-endian, i.e. native here). Packets land in a 1 s
+   ring by their sample position (gaps become silence); a Leopard AudioQueue pulls 512-frame
+   buffers from it. Playback starts once --audio-delay ms (default 60, to line up with the
+   picture) are buffered, and rebuffers after an underrun. The two machines' clocks differ
+   slightly, so when the fill drifts off target one frame in 200 is skipped or repeated. */
+static int audio_on = 1;
+static double audio_delay_ms = 60;
+#define ARING AUDIO_RATE
+static int16_t aring[ARING * 2];
+static pthread_mutex_t alock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t a_end, a_read;                       /* stream positions (sample frames) */
+static int a_have, a_playing;
+static volatile uint32_t ast_packets, ast_underruns, ast_gaps, ast_skip, ast_dup, ast_resets;
+static volatile double ast_fill_sum; static volatile uint32_t ast_fill_n;
+
+static void audio_received(const AudioHdr *h, const int16_t *samples) {
+    uint32_t pos = h->pos; int n = h->frames;
+    pthread_mutex_lock(&alock);
+    if (!a_have || (int32_t)(pos - a_end) > ARING / 2 || (int32_t)(a_end - pos) > ARING / 2) {   /* (re)start */
+        memset(aring, 0, sizeof aring); a_end = a_read = pos; a_playing = 0; a_have = 1; ast_resets++;
+    }
+    if ((int32_t)(pos - a_end) > 0) {               /* lost packets: silence */
+        for (uint32_t p = a_end; p != pos; p++) aring[(p % ARING) * 2] = aring[(p % ARING) * 2 + 1] = 0;
+        ast_gaps++;
+    }
+    for (int k = 0; k < n; k++) {
+        uint32_t i = ((pos + k) % ARING) * 2;
+        aring[i] = samples[2 * k]; aring[i + 1] = samples[2 * k + 1];
+    }
+    if ((int32_t)(pos + n - a_end) > 0) a_end = pos + n;
+    ast_packets++;
+    pthread_mutex_unlock(&alock);
+}
+
+static void audio_pull(void *ud, AudioQueueRef q, AudioQueueBufferRef b) {
+    (void)ud;
+    int n = (int)(b->mAudioDataBytesCapacity / 4);
+    int16_t *o = b->mAudioData;
+    /* The queue itself holds ~2 of its 512-frame buffers ahead of the speaker, so the ring only
+       needs the rest of the delay. */
+    int target = (int)(audio_delay_ms * AUDIO_RATE / 1000) - 2 * 512; if (target < 512) target = 512;
+    pthread_mutex_lock(&alock);
+    int fill = a_have ? (int)(a_end - a_read) : 0;
+    if (!a_playing && fill >= target) a_playing = 1;
+    if (a_playing) { ast_fill_sum += (fill + 2 * 512) * 1000.0 / AUDIO_RATE; ast_fill_n++; }   /* incl. the queue */
+    int adjust = !a_playing ? 0 : fill > target + AUDIO_RATE * 30 / 1000 ? 1 : fill < target - AUDIO_RATE * 20 / 1000 ? -1 : 0;
+    for (int k = 0; k < n; k++) {
+        if (a_playing && (int32_t)(a_end - a_read) > 0) {
+            uint32_t i = (a_read % ARING) * 2;
+            o[2 * k] = aring[i]; o[2 * k + 1] = aring[i + 1];
+            if (adjust < 0 && k % 200 == 199) { ast_dup++; continue; }   /* repeat this frame */
+            a_read++;
+            if (adjust > 0 && k % 200 == 199 && (int32_t)(a_end - a_read) > 0) { a_read++; ast_skip++; }
+        } else {
+            if (a_playing) { a_playing = 0; ast_underruns++; }           /* ran dry: wait to refill */
+            o[2 * k] = o[2 * k + 1] = 0;
+        }
+    }
+    pthread_mutex_unlock(&alock);
+    b->mAudioDataByteSize = (UInt32)(n * 4);
+    AudioQueueEnqueueBuffer(q, b, 0, NULL);
+}
+
+static AudioQueueRef audio_queue;
+static void audio_start(void) {
+    AudioStreamBasicDescription f; memset(&f, 0, sizeof f);
+    f.mSampleRate = AUDIO_RATE; f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsBigEndian | kLinearPCMFormatFlagIsPacked;
+    f.mBytesPerPacket = 4; f.mFramesPerPacket = 1; f.mBytesPerFrame = 4; f.mChannelsPerFrame = 2; f.mBitsPerChannel = 16;
+    OSStatus e = AudioQueueNewOutput(&f, audio_pull, NULL, NULL, NULL, 0, &audio_queue);   /* its own thread */
+    if (e) { printf("audio: no output (%d); continuing without sound\n", (int)e); audio_queue = NULL; return; }
+    for (int k = 0; k < 3; k++) {
+        AudioQueueBufferRef b;
+        if (AudioQueueAllocateBuffer(audio_queue, 512 * 4, &b)) continue;
+        audio_pull(NULL, audio_queue, b);
+    }
+    AudioQueueStart(audio_queue, NULL);
+    printf("audio: playing the Mac's sound, %.0f ms buffer\n", audio_delay_ms);
+}
+
 /* ---------------- receive thread ---------------- */
 static void *receive_thread(void *arg) {
     (void)arg;
@@ -676,6 +758,13 @@ static void *receive_thread(void *arg) {
                     asm_got += v.len;
                     if (asm_got == v.total_len) { video_received(&v, asm_buf); asm_on = 0; }
                 }
+            } else if (h.type == PKT_AUDIO && audio_on && (size_t)n >= sizeof h + sizeof(AudioHdr)) {
+                AudioHdr a; memcpy(&a, pkt + sizeof h, sizeof a);
+                a.pos = ntohl(a.pos); a.frames = ntohs(a.frames);
+                if (a.channels == 2 && a.rate_khz == 48 && a.frames <= AUDIO_MAX_FRAMES &&
+                    sizeof h + sizeof a + (size_t)a.frames * 4 <= (size_t)n)
+                    audio_received(&a, (const int16_t *)(pkt + sizeof h + sizeof a));   /* big-endian = native */
+                else rx.bad_packets++;
             } else if (h.type == PKT_FRAME_END) {
                 Ready e; memset(&e, 0, sizeof e);
                 e.kind = Q_MARK; e.frame = frame; e.arrived_us = now_us();
@@ -885,6 +974,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-lazy-sync")) lazy_sync = 0;
         else if (!strcmp(argv[i], "--no-cache-flush")) cache_flush = 0;
         else if (!strcmp(argv[i], "--video-565")) video_565 = 1;
+        else if (!strcmp(argv[i], "--no-audio")) audio_on = 0;
+        else if (!strcmp(argv[i], "--audio-delay") && i + 1 < argc) audio_delay_ms = atof(argv[++i]);
         else if (!strcmp(argv[i], "--no-verify")) verify = 0;
         else if (!strcmp(argv[i], "--display-rt")) display_rt = 1;
         else if (!strcmp(argv[i], "--display-normal")) display_rt = 0;
@@ -941,6 +1032,7 @@ int main(int argc, char **argv) {
     pthread_create(&rt, NULL, receive_thread, NULL);
     pthread_create(&dt, NULL, decode_thread, NULL);
     pthread_t vt; pthread_create(&vt, NULL, video_thread, NULL);
+    if (audio_on) audio_start();
     GLuint vtex[VNB]; int vtex_w[VNB] = { 0 }, vtex_h[VNB] = { 0 };
     glGenTextures(VNB, vtex);
     uint32_t video_shown = 0, vhist[5] = { 0 }; double video_last_t = 0;
@@ -1139,6 +1231,12 @@ int main(int argc, char **argv) {
                        video_decoded, video_decoded ? video_decode_us / video_decoded / 1000 : 0, video_shown, video_dropped,
                        vhist[1], vhist[2], vhist[3], vhist[4]);
                 video_decoded = video_dropped = video_shown = 0; video_decode_us = 0; memset(vhist, 0, sizeof vhist);
+            }
+            if (ast_packets || ast_underruns) {
+                printf("audio: %u packets/s, buffer %.0f ms (target %.0f), underruns %u, gaps %u, drift fixes +%u/-%u, restarts %u\n",
+                       ast_packets, ast_fill_n ? ast_fill_sum / ast_fill_n : 0, audio_delay_ms, ast_underruns, ast_gaps,
+                       ast_dup, ast_skip, ast_resets);
+                ast_packets = ast_underruns = ast_gaps = ast_dup = ast_skip = ast_resets = 0; ast_fill_sum = 0; ast_fill_n = 0;
             }
             printf("decoder held off for the GPU: %.0f ms/s\n", bus_wait_us / 1000); bus_wait_us = 0;
             printf("worst frame: %.1f ms wall, %.1f ms on CPU | copies %.1f, tiles %.1f, sync %.1f ms\n",
