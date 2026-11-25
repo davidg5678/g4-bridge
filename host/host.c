@@ -557,6 +557,7 @@ static uint32_t input_seen;             /* newest input seq applied (dedups the 
 static int input_new;                   /* input arrived since the last frame was rendered */
 static int have_feedback;
 static ClientStats prev_cs; static int have_cs;
+static volatile int client_presented = -1;   /* new frames the iMac showed in its last second */
 
 static void poll_client(void) {
     uint8_t in[4096]; ssize_t r;
@@ -588,6 +589,7 @@ static void poll_client(void) {
                 printf("    iMac: present %3u fps | applied %4u tiles/s | dropped %u | decode %5.1f ms/s | %.2f MB/s\n",
                        cs.frames_presented - prev_cs.frames_presented, cs.tiles_applied - prev_cs.tiles_applied,
                        cs.tiles_dropped - prev_cs.tiles_dropped, cs.decode_us_per_s / 1000.0, (cs.bytes - prev_cs.bytes) / 1e6);
+            if (have_cs) client_presented = (int)(cs.frames_presented - prev_cs.frames_presented);
             prev_cs = cs; have_cs = 1;
         }
     }
@@ -612,6 +614,11 @@ static AAConfig aa;                     /* text pipeline settings (screen source
 static const char *aa_mode = "native";  /* native: 1x display; gray/subpixel: 2x HiDPI render, resampled */
 static double ui_scale = 1.0;
 static double display_hz = 60.0;        /* --hz: virtual display refresh (the iMac runs at 59.93) */
+/* Cadence: while there is motion, send a frame only every Nth refresh (60/30/20 fps) on an
+   even grid. When the iMac can't keep up, a steady 30 looks smoother than 25-40 with uneven
+   gaps. --cadence auto (default) steps N up when the iMac falls behind and back down when it
+   has headroom; --cadence 1|2|3 fixes it. Frames without recent motion are never held back. */
+static int cadence_fixed = 0, cadence = 1;
 static const char *config_path;         /* --config FILE: aa settings, re-read when the file changes */
 
 static int load_config(int announce) {  /* returns 1 if settings changed */
@@ -645,8 +652,12 @@ static void *frame_loop(void *arg) {
     struct { uint32_t frames, dirty, s1, s2, refine, trickle, deferred, ops; uint64_t enc, raw; double wait_us, encode_us; uint32_t rows; } st;
     memset(&st, 0, sizeof st);
     next_send_t = now_us();
+    int motion_age = 1000;                              /* frames since one with real motion */
+    double next_slot = 0;                               /* cadence grid */
+    int over_s = 0, good_s = 0, hold_s = 5; double last_down = 0;   /* auto cadence */
 
     for (cur_frame = 1; ; cur_frame++) {
+        int pacing = cadence > 1 && motion_age < 30;
         /* 1. pacing. Screen: one frame per captured frame (a separate clock resampled the
            capture: some frames sent twice, some skipped = scroll judder); after 100 ms without
            a new capture, send anyway so refresh and feedback keep going. Demo: frame clock.
@@ -664,6 +675,12 @@ static void *frame_loop(void *arg) {
             if (input_new && now_us() - last_frame_start >= 4000) break;
             usleep(500);
         }
+        if (pacing) {                                   /* hold to the even grid; input doesn't jump it */
+            double period = cadence * 1e6 / display_hz;
+            while (now_us() < next_slot - 500) { poll_client(); usleep(250); }
+            double tn = now_us();
+            next_slot = tn > next_slot + period ? tn + period : next_slot + period;
+        } else next_slot = now_us();
         double t_wait = now_us();
         if (use_flow && have_feedback) {
             while (cur_frame - 1 - client_applied >= (uint32_t)inflight && now_us() - t_wait < 250000) {
@@ -751,6 +768,7 @@ static void *frame_loop(void *arg) {
         for (int i = 0; i < N_TILES; i++) if (dirty[i]) {
             if (use_scale && !scrolling[i] && __builtin_popcount(motion_bits[i] & 0x0F) >= 3) n_motion++; else n_static++;
         }
+        motion_age = n_motion >= 8 ? 0 : motion_age + 1;
         double est_static = n_static * 1500.0;
         int motion_sc = est_static + n_motion * avg_motion_bytes[0] <= frame_budget ? 0
                       : est_static + n_motion * avg_motion_bytes[1] <= frame_budget ? 1 : 2;
@@ -799,11 +817,30 @@ static void *frame_loop(void *arg) {
         double t = now_us();
         if (t >= next_report) {
             double f = st.frames ? st.frames : 1;
+            if (!cadence_fixed) {                       /* auto cadence, once a second */
+                int cp = client_presented;
+                int behind = st.wait_us > 150000 || (cp >= 0 && st.frames >= 10 && cp < 0.9 * st.frames);
+                if (motion_age >= 120) { cadence = 1; over_s = good_s = 0; hold_s = 5; }
+                else if (motion_age < 30 && t - start > 4e6) {   /* not during start-up (stats lag) */
+                    if (behind) { over_s++; good_s = 0; }
+                    else { over_s = 0; if (st.wait_us < 30000) good_s++; }
+                    if (over_s >= 2 && cadence < 3) {
+                        if (t - last_down < 4e6) hold_s = hold_s * 2 > 60 ? 60 : hold_s * 2;   /* stepping down failed: wait longer */
+                        cadence++; over_s = good_s = 0;
+                        printf("cadence: iMac behind (%d of %u frames shown, flow wait %.0f ms/s) -> %.0f fps\n",
+                               cp, st.frames, st.wait_us / 1000, display_hz / cadence);
+                    } else if (cadence > 1 && good_s >= hold_s) {
+                        cadence--; good_s = 0; last_down = t;
+                        printf("cadence: headroom for %d s -> trying %.0f fps\n", hold_s, display_hz / cadence);
+                    }
+                }
+            }
             printf("host: %3u fps | %5.1f tiles/frame (%4.1f at 1/2, %4.1f at 1/4) + %4.1f sharpen + %3.1f refresh | "
-                   "%2.0f copy ops, %3.0f rows/frame | %6.1f KB/frame | %5.2f MB/s | flow wait %3.0f ms/s | lag %d\n",
+                   "%2.0f copy ops, %3.0f rows/frame | %6.1f KB/frame | %5.2f MB/s | flow wait %3.0f ms/s | lag %d | cadence %d%s\n",
                    st.frames, st.dirty / f, st.s1 / f, st.s2 / f, st.refine / f, st.trickle / f,
                    st.ops / f, st.rows / f, st.enc / 1024.0 / f, stat_bytes / 1e6, st.wait_us / 1000.0,
-                   have_feedback ? (int)(cur_frame - client_applied) : -1);
+                   have_feedback ? (int)(cur_frame - client_applied) : -1, cadence,
+                   cadence > 1 && motion_age >= 30 ? " (idle: not pacing)" : "");
             if (screen_source) printf("      pipeline %.1f ms/frame | captures bunched %u gapped %u | sends bunched %u gapped %u\n",
                                       capture_process_ms(), cap_bunched, cap_gapped, send_bunched, send_gapped);
             cap_bunched = cap_gapped = send_bunched = send_gapped = 0;
@@ -826,6 +863,10 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--no-flow")) { use_flow = 0; continue; }
+        if (!strcmp(a, "--cadence") && v) { cadence_fixed = strcmp(v, "auto") ? atoi(v) : 0;
+            if (cadence_fixed < 0 || cadence_fixed > 3) cadence_fixed = 0;
+            if (cadence_fixed) cadence = cadence_fixed;
+            i++; continue; }
         if (!strcmp(a, "--no-scale")) { use_scale = 0; continue; }
         if (!strcmp(a, "--no-copy")) { use_copy = 0; continue; }
         if (!strcmp(a, "--inject")) { inject = 1; continue; }

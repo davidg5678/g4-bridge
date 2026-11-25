@@ -231,6 +231,11 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **Model fix:** the host's model assumed the client starts black, but the client starts with a checkerboard. A tile that was black on the Mac from the start was never sent until the trickle refresh. Both sides now share `start_color()`.
 - Remaining blemishes are test artifacts: the startup second, and the second with `--snapshot` (glReadPixels on the display thread). **Not yet confirmed by eye.**
 
+### Video smoothness (2026-11-24)
+- **Scaled tiles no longer sync whole slots.** A 1/4 or 1/2 tile writes only its corner, and nothing reads the rest. With full-screen demo video, the client was copying 16,000 whole tiles a second (~130 MB/s), starving the GPU of memory bandwidth. Presented fps went from **7–13 to a steady 58**, every frame held 1 refresh, decoder 520 → 200 ms/s.
+- **Cadence (`--cadence auto|1|2|3`, host).** While there's motion, frames go out on an even grid at 60/30/20 fps. Auto steps down when the iMac falls behind: it showed under 90% of the frames sent, or flow wait exceeded 150 ms/s, for 2 s. It steps back up after 5 s of headroom, doubling the hold (up to 60 s) when a step up quickly fails. Frames without recent motion are never held back. `--cadence 2` on demo video: every frame held exactly 2 refreshes.
+- The client's judder line now has a histogram of how many refreshes each frame stayed up.
+
 ## Repo layout
 ```
 host/       Swift/ObjC sender (built natively, arm64)

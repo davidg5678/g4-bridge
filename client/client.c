@@ -99,6 +99,7 @@ static struct {
 } rx;
 static volatile uint32_t frames_presented;
 static uint32_t judder_repeats, judder_skips, judder_frames;   /* display thread */
+static uint32_t ival_hist[5];                         /* refreshes each new frame stayed up: 1, 2, 3, 4+ (display thread) */
 static uint32_t repeats_starved, repeats_overrun;     /* repeats with no frame ready / with one waiting */
 static int saw_empty;                                 /* since the last present, a loop found nothing to show */
 static volatile uint32_t done_bunched, done_gapped;  /* decoder: frames finished <8 ms / >25 ms apart */
@@ -272,8 +273,11 @@ static void apply_tile(const Ready *r) {
     int i = r->idx, sc = CODEC_SCALE(r->codec), side = TILE >> sc, raw = side * side * 2;
     if (sc > MAX_SCALE) { rx.tiles_dropped++; return; }
     int b = back;
-    if (sc) ensure_synced(i);                        /* writes only the corner: keep the rest current */
-    else if (stale[i]) { stale[i] = 0; sync_skipped++; }   /* overwritten whole */
+    /* A full-res tile overwrites the whole slot. A scaled one writes only its corner, and
+       the rest of the slot is never used: the GPU samples just the corner, the host never
+       copies from or onto scaled tiles, and the verify skips them. So neither needs the
+       old content (syncing whole slots for scaled video tiles was ~130 MB/s of memcpy). */
+    if (stale[i]) { stale[i] = 0; sync_skipped++; }
     touched[i] = 1;
     uint16_t *slot = TILE_SLOT(b, i), *dst = sc ? tmp : slot;   /* full-res decodes in place */
     if (CODEC_ENC(r->codec) == CODEC_RAW565) {
@@ -839,6 +843,7 @@ int main(int argc, char **argv) {
             uint32_t fr = buf_frame[fb];
             if (last_t > 0 && fr > last_frame && fr - last_frame < 30) {
                 int refreshes = (int)((t_now - last_t) / refresh_us + 0.5);
+                ival_hist[refreshes < 1 ? 1 : refreshes > 4 ? 4 : refreshes]++;
                 if (refreshes > 1 && refreshes < 30) {
                     judder_repeats += refreshes - 1;
                     if (saw_empty) repeats_starved += refreshes - 1; else repeats_overrun += refreshes - 1;
@@ -870,9 +875,11 @@ int main(int argc, char **argv) {
             }
             in_events = 0;
             if (judder_frames) printf("judder: %u new frames, %u repeated refreshes (%u no frame ready, %u display "
-                                      "overran), %u skipped frames | decoded frames bunched %u, gapped %u\n",
+                                      "overran), %u skipped frames | decoded frames bunched %u, gapped %u | "
+                                      "frame held 1:%u 2:%u 3:%u 4+:%u refreshes\n",
                                       judder_frames, judder_repeats, repeats_starved, repeats_overrun, judder_skips,
-                                      done_bunched, done_gapped);
+                                      done_bunched, done_gapped, ival_hist[1], ival_hist[2], ival_hist[3], ival_hist[4]);
+            memset(ival_hist, 0, sizeof ival_hist);
             done_bunched = done_gapped = 0; repeats_starved = repeats_overrun = 0;
             if (lag_n) printf("frame ends: arrived gapped %u | decoded after arrival: avg %.1f ms, max %.1f ms, %u over 10 ms\n",
                               arrive_gapped, lag_sum_us / lag_n / 1000, lag_max_us / 1000, lag_over10);
