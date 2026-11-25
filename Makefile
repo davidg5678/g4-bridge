@@ -12,7 +12,7 @@ HOST_CFLAGS := -std=gnu99 -O2 -Wall -Wno-unused-function -Ibench
 IMAC    := imac
 REMOTE  := bridge
 
-PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth build/ppc/winlist build/ppc/jpegbench build/ppc/rectbench
+PPC_BINS  := build/ppc/smoke build/ppc/cpubench build/ppc/glbench build/ppc/netbench build/ppc/client build/ppc/inputsynth build/ppc/winlist build/ppc/jpegbench build/ppc/rectbench build/ppc/gammaq
 HOST_BINS := build/host/netbench build/host/G4Bridge.app build/host/G4BridgeMenu.app
 
 all: $(PPC_BINS) $(HOST_BINS)
@@ -50,6 +50,9 @@ $(LJT)/libturbojpeg.a: third_party/libjpeg-turbo/src/jdcolor.c third_party/libjp
 
 build/ppc/jpegbench: bench/jpegbench.c $(LJT)/libturbojpeg.a | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -Ithird_party/libjpeg-turbo/src -I$(LJT) -o $@ $< $(LJT)/libturbojpeg.a -framework ApplicationServices
+
+build/ppc/gammaq: bench/gammaq.c | build/ppc
+	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework ApplicationServices
 
 build/ppc/rectbench: bench/rectbench.c | build/ppc
 	$(PPC_CC) $(PPC_CFLAGS) -o $@ $< -framework OpenGL -framework ApplicationServices

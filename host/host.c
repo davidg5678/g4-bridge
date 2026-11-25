@@ -1,30 +1,23 @@
-/* Mac host for the iMac G4 display bridge: demo frames, no screen capture yet.
+/* Mac host for the iMac G4 display bridge (README.md has the full picture and all options).
  *
- *   G4Bridge [--source demo|screen] [--test-window] [--dest 192.168.2.3]
- *            [--demo ui|static|video|input] [--seconds N] [--fps 60]
- *            [--rate 90] [--trickle 6] [--dgram 8872] [--data DIR]
- *            [--no-flow] [--no-scale] [--no-copy] [--inflight 2] [--inject]
+ *   G4Bridge [--source screen|demo] [--test-window] [--demo ui|static|video|input|drag|dragvideo]
+ *            [--video-fps 60|30] [--cadence auto|1|2|3] [--config FILE] [--seconds N] ...
  *
- * --source screen creates a 1440x900 virtual display and captures it with ScreenCaptureKit
- * (capture.m); only that display is captured. --test-window puts an animated window on it.
- *
- * Input from the iMac (PKT_INPUT) is echoed into the demo frame: a ring at the iMac's
- * pointer and a panel with the last key and typed text, so the loop can be seen and timed
- * without touching this Mac. --inject also posts the events to this Mac with CGEventPost
- * (needs Accessibility permission for G4Bridge; off by default because, until there is a
- * virtual display, the pointer and clicks would land on the real main display).
- *
- * Each frame:
- *  1. Flow control: wait until the client has applied all but --inflight frames
- *     (PKT_FEEDBACK), so the host slows down instead of overrunning the G4.
- *  2. Render the demo (its animation follows wall-clock time, not frames sent).
- *  3. Scroll detection: per 64-px column strip, match row hashes against the host's model
- *     of the client screen to find a vertical shift; emit PKT_COPY ops and apply them to
- *     the model, so only newly exposed rows need sending.
- *  4. Diff tiles against the model. Tiles that changed in 3 of the last 4 rendered frames
- *     are "motion" and go at 1/2 resolution (1/4 if the frame is over its byte budget).
- *     Scaled tiles that have stopped changing are re-sent at full resolution.
- *  5. LZ4 each tile, pack into datagrams, pace at --rate, send FRAME_END.
+ * --source screen creates a 1440x900 virtual display and captures only it (capture.m); the
+ * colour pipeline (aa.c) converts each frame to RGB565 for the iMac's gamma 1.8 display.
+ * The host keeps a model of what the iMac shows, and each frame:
+ *  1. Pacing and flow control: one frame per captured frame (on an even 60/30/20 fps grid
+ *     while things move and the iMac is behind); at most --inflight frames ahead of it.
+ *  2. Scroll detection: vertical shifts per 64-px column strip -> copy ops.
+ *  3. Moved windows: candidate vectors (pointer deltas, last vector, a small search) tested
+ *     per tile; exact matches -> 2D copy ops.
+ *  4. Video: a steady, persistently changing region is sent as one downscaled JPEG; tiles
+ *     under it are skipped.
+ *  5. Changed tiles: LZ4, at 1/2 or 1/4 scale only when motion exceeds the byte budget;
+ *     scaled tiles are re-sent sharp once they stop. Datagrams paced at --rate.
+ *  6. Drift check: the iMac checksums 1/60 of its tiles each frame against the model.
+ * Input from the iMac (PKT_INPUT, only when its client runs with --input) can be posted to
+ * this Mac with --inject (Accessibility); both are off by default.
  */
 #include <stdio.h>
 #include <stdlib.h>

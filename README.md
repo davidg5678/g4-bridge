@@ -1,0 +1,432 @@
+# G4 Bridge: an iMac G4 as a second display for a modern Mac
+
+G4 Bridge turns an **Early 2003 17″ iMac G4** (1 GHz PowerPC G4, GeForce4 MX, 1440×900 LCD) into a
+low-latency secondary display for an Apple Silicon MacBook, over a direct Ethernet cable. The Mac
+creates a 1440×900 virtual display, captures it, and streams it. The iMac, running Mac OS X 10.5
+Leopard, shows it full-screen.
+
+It isn't VNC or a video codec. It's a custom pipeline built around what the 2003 hardware can do:
+- 100 Mbit Ethernet (~11.8 MB/s)
+- ~300 MB/s of memory bandwidth
+- a G4 with AltiVec but no video decoder
+- a GPU that can scale textures for free
+
+What it does today:
+
+| Content | Result on the iMac |
+| :--- | :--- |
+| Text, UI, terminals | Native 1440×900, lossless, colour-corrected for the iMac's gamma 1.8 display, 60 fps |
+| Scrolling | Sent as copy operations plus the newly exposed rows: 60 fps, sharp |
+| Dragged windows | Sent as copy operations (like VNC's CopyRect): sharp at 60 fps |
+| Video | Detected automatically, sent as one JPEG rectangle and upscaled on the GPU: 480×300 at 60 fps or 720×450 at 30 fps, ~1–1.5 MB/s |
+| Other heavy motion | Tiles downscaled to 1/2 or 1/4; the frame rate locks to an even 60/30/20 if the iMac falls behind |
+| Pointer | The Mac's pointer is drawn into the picture |
+| Correctness | A built-in drift check compares the iMac's memory with the Mac's model every second |
+
+Input forwarding from the iMac's keyboard and mouse exists, but it's **off** by the owner's choice
+(see [Input](#input-forwarding-off-by-default)). Sound isn't carried.
+
+---
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Hardware and network](#hardware-and-network)
+- [First-time setup](#first-time-setup)
+- [Using it](#using-it)
+- [How it works](#how-it-works)
+- [Options reference](#options-reference)
+- [Diagnostics and testing](#diagnostics-and-testing)
+- [Measured performance](#measured-performance)
+- [Troubleshooting](#troubleshooting)
+- [Repository layout](#repository-layout)
+- [Privacy](#privacy)
+- [Credits and licences](#credits-and-licences)
+
+---
+
+## Quick start
+
+Once [set up](#first-time-setup):
+
+```bash
+make && make deploy                 # build both sides, copy the iMac side over
+open build/host/G4BridgeMenu.app    # menu-bar app: Start / Stop, status, video mode, dashboard
+```
+
+Or from a terminal:
+
+```bash
+tools/run-screen.sh                 # runs until you quit
+```
+
+**To stop:**
+- **Stop Bridge** in the menu
+- **Control-Option-Command-Q** on the iMac
+- **Ctrl-C** in the terminal
+
+Either side shuts down by itself a few seconds after the other stops.
+
+Arrange the new **"iMac G4 (G4Bridge)"** display in System Settings → Displays like any monitor.
+
+---
+
+## Hardware and network
+
+| | |
+| :--- | :--- |
+| iMac | Early 2003 17″ iMac G4, 1 GHz G4 (7450), 1 GB RAM, GeForce4 MX 64 MB, 1440×900 |
+| iMac OS | Mac OS X **10.5.9** (build 9L31b). The machine dual-boots 10.2.8, which this project doesn't touch. |
+| Mac | Apple Silicon MacBook, current macOS |
+| Link | **Direct Ethernet cable**: Mac `192.168.2.1` (USB Ethernet, `en8`) ↔ iMac `192.168.2.3` |
+
+There's no router, DNS or internet for the iMac; it stays offline.
+
+- The Mac reaches the iMac as `ssh imac`, with an RSA key and `+ssh-rsa`, because Leopard ships OpenSSH 5.2.
+- `~/.ssh/config` uses `ControlMaster`, so repeated `ssh`/`rsync` calls are fast.
+- Leopard has no `pkill`/`pgrep`; use `ps -axo pid,command | grep …`.
+
+---
+
+## First-time setup
+
+### 1. Cross toolchain (Mac → PowerPC Leopard)
+
+`toolchain/` builds **GCC 14.3** with darwin-xtools/ld64 for `powerpc-apple-darwin9` on Apple Silicon.
+This needed patches for 16 KB host pages. The SDK comes from Apple's Xcode 3.1.4 DVD image
+(`xcode314_2809_developerdvd.dmg`; not redistributable, so it isn't in git).
+See **[toolchain/README.md](toolchain/README.md)**.
+
+All iMac binaries use:
+`-mcpu=7450 -maltivec -mmacosx-version-min=10.5 -static-libgcc`.
+
+### 2. Benchmark and demo frames
+
+```bash
+bench/data/make_frames.sh           # needs ImageMagick and Pillow; writes code.argb, photo.argb
+```
+
+### 3. Code-signing identity (keeps macOS permissions across rebuilds)
+
+```bash
+tools/make-signing-cert.sh          # self-signed "G4Bridge Local Signing" in the login keychain
+```
+
+Optionally, to stop keychain prompts when signing:
+
+```bash
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -l "G4Bridge Local Signing" ~/Library/Keychains/login.keychain-db
+```
+
+This lets any program running as you sign with this key silently. Macs tie G4Bridge's Screen Recording
+and Local Network permissions to this certificate, so weigh that before running it.
+
+### 4. Build and deploy
+
+```bash
+make            # build/ppc/* (iMac) and build/host/*.app (Mac); also builds libjpeg-turbo via CMake
+make deploy     # rsync the iMac binaries to imac:bridge/
+```
+
+### 5. macOS permissions for G4Bridge (asked on first run)
+
+- **Screen & System Audio Recording**: to capture the virtual display, and only that display.
+- **Local Network**: to send to the iMac.
+  - Right after a rebuild, macOS sometimes refuses for a moment; the host retries for 15 s.
+  - If it never connects, toggle G4Bridge off and on in Privacy & Security → Local Network.
+
+---
+
+## Using it
+
+### Menu-bar app (`build/host/G4BridgeMenu.app`)
+
+- **Status:** live fps and iMac CPU, whether video mode is on, and drift-check health. It also notices a
+  bridge started from a terminal.
+- **Start / Stop Bridge:** runs `tools/run-screen.sh`, so it behaves exactly like the terminal.
+- **Video** (takes effect at the next start):
+  - Smooth: 480×300 at 60 fps (default)
+  - Sharper: 720×450 at 30 fps
+  - Off: tiles only
+- **Open Dashboard** (starts it if needed), **Show Logs**, and **Quit** (also stops the bridge).
+- Every click and the script's output go to `build/logs/menu.log`.
+
+### Terminal
+
+```bash
+tools/run-screen.sh [seconds]                         # without seconds: until you quit
+HOST_ARGS="--video-fps 30" tools/run-screen.sh        # host options
+CLIENT_ARGS="--no-cache-flush" tools/run-screen.sh    # iMac client options
+```
+
+A timed run also saves a snapshot of the iMac's screen 2 s before the end, which causes a one-refresh
+hitch. Logs go to `build/logs/host.log` and `build/logs/client.log`.
+
+### Live dashboard
+
+```bash
+python3 tools/dashboard.py          # then open http://127.0.0.1:8765
+```
+
+It reads the live logs once a second and charts the last 3 minutes:
+- frames shown and repeated
+- iMac CPU
+- network
+- iMac thread time
+- video pictures
+- the host's send rate
+
+Headline tiles show video mode, moved-window copies, the frame-rate cap and the drift check. It runs on
+`127.0.0.1` only.
+
+### Text tuning
+
+```bash
+tools/tune.sh [native|gray|subpixel] [seconds]
+```
+
+This streams the test window's text specimen. Edit `tools/g4bridge.conf` while it runs and the iMac
+updates within a second.
+
+- **Native** (macOS renders at 1440×900) looks crispest and is the default.
+- The 2× HiDPI modes resample a Retina render: smoother but softer, and slower.
+- `display_gamma` (default **1.8**) re-encodes sRGB for the iMac's display. Its profile measures gamma
+  1.8, Leopard's default; unconverted sRGB looked washed out and thin. Higher values are darker; `2.2`
+  turns it off.
+
+### Input forwarding (off by default)
+
+The client can capture the iMac's keyboard and mouse and send them to the Mac (`--input`), and the host
+can post them as real events (`--inject`, which needs Accessibility). The owner turned input capture
+**off**, so normal runs use neither. Use the Mac's own keyboard and trackpad. The Mac's pointer is drawn
+into the picture whenever `--inject` is off.
+
+---
+
+## How it works
+
+```
+ MacBook (host, G4Bridge.app)                          iMac G4 (client, ./client on Leopard)
+ ───────────────────────────                           ─────────────────────────────────────
+ CGVirtualDisplay 1440x900                             receive thread (real-time)
+   └ ScreenCaptureKit (this display only)                reassembles tiles / copies / JPEG
+       └ colour pipeline: sRGB → gamma 1.8 → RGB565         │
+ per frame, against a model of the iMac screen:        decode thread (real-time)
+   1 flow control (≤2 frames in flight)                  LZ4 tiles + copy ops into the back
+   2 scroll detection → vertical copy ops                copy of tile memory (4 copies,
+   3 moved windows → 2D copy ops                         lazy sync, cache flush, verify)
+   4 video region → one JPEG (ImageIO)      UDP          │
+   5 changed tiles → LZ4 (1/2, 1/4 if moving) ═══════► video thread (real-time)
+   6 cadence: even 60/30/20 fps under load   ~1-9 MB/s   libjpeg-turbo (AltiVec) → BGRA texture
+   7 rolling drift check                    ◄═══════     │
+                                            feedback,  display thread (real-time, vsync)
+                                            stats,       draws only changed tiles + the video
+                                            verify       quad onto a preserved back buffer
+```
+
+### Host (`host/`)
+
+- **`capture.m`:** creates the virtual display with the private `CGVirtualDisplay` API, and captures
+  only that display with ScreenCaptureKit. It runs one host frame per captured frame, with the capture
+  interval at 1/120 so frames never alias, and runs the test window.
+- **`aa.c`:** the colour/text pipeline: optional 2× resampling, subpixel rendering and sharpening,
+  display-gamma conversion, and RGB565 rounding that keeps greys neutral.
+- **`host.c`:** the frame loop. It keeps a **model** of what the iMac shows, and every decision is made
+  against that model:
+  - **Scroll copies:** per 64-px column strip, row hashes find vertical shifts.
+  - **Moved windows:** candidate vectors come from pointer deltas, last frame's vector, and a ±96 px
+    search for textured tiles. A tile becomes a copy only if its pixels exactly equal the model shifted
+    by that vector.
+  - **Motion tiles:** tiles that changed in 3 of the last 4 frames are downscaled only when the frame's
+    byte budget requires it, and are re-sent sharp once they stop.
+  - **Video region:** the largest connected cluster of tiles that changed in each of the last 5 frames:
+    ≥24 tiles, no scroll there in the last second, edges steady within 3 px for 6 frames (~0.18 s).
+    - The picture is trimmed to the exact changing pixels and sent as one downscaled JPEG.
+    - Tiles fully inside aren't sent; tiles partly inside are sent sharp.
+    - It ends at once when the region is dragged, or after 5 quiet frames.
+  - **Cadence:** while there's motion, frames go out on an even 60/30/20 fps grid. It steps down when the
+    iMac shows under 90% of frames, and back up with backoff.
+  - **Pacing and flow control:** 8872-byte datagrams (six IP fragments), paced at 90 Mbit/s, with at most
+    2 frames ahead of the iMac.
+  - **Shutdown:** the host exits 5 s after the iMac goes silent.
+- **`jpeg.m`:** ImageIO JPEG encoding with colour-profile segments stripped; profiled JPEGs decoded
+  3–4× slower on the G4.
+- **`menubar.m`:** the menu-bar app.
+
+### Client (`client/client.c`, one file, gcc-4.2-compatible C)
+
+- **Tile memory is the texture:** 4 copies of 345 tile slots, each slot a 64×64 RGB565 block. They're
+  exposed to the GPU as client-storage textures, so it reads them over AGP without `glTexSubImage`.
+- **The GPU reads only the front copy.** The decoder writes the back copy, and finished frames wait in a
+  2-deep jitter buffer, shown one per refresh.
+- **Lazy sync:** a new back copy fetches only the tiles the next frame won't overwrite. Copies read from
+  the previous frame directly.
+- **Cache flush:** written tile memory is pushed from the G4's caches to RAM (`dcbst`) before the GPU
+  may read it. Without it, stale 16-pixel runs showed up as short horizontal rows.
+- **Video:** a real-time thread decodes the JPEG with **libjpeg-turbo** (AltiVec, 2.3× faster than
+  Leopard's ImageIO) into triple-buffered BGRA textures. libjpeg's memory is cached between pictures.
+  Each picture is drawn as one GL_LINEAR quad.
+- **Display:** a real-time thread draws only changed tiles onto a preserved back buffer
+  (`kCGLPFABackingStore`), then the video quad, and swaps at vsync.
+- **Drift check:** each frame checksums 1/60 of the tiles (PKT_VERIFY), so every tile is checked once a
+  second against the host's model.
+- **Shutdown:** the client exits 10 s after the host goes silent. Control-Option-Command-Q quits.
+
+### Protocol (`proto/bridge_proto.h`, version 7, UDP port 47100 on the iMac / 47101 on the Mac)
+
+| Packet | Direction | Contents |
+| :--- | :--- | :--- |
+| `PKT_TILES` | Mac → iMac | chunks of LZ4/raw RGB565 tiles (scale 1, 1/2, 1/4) |
+| `PKT_COPY` | Mac → iMac | copy ops `{x,y,w,h,dy,dx}`, sent twice (a lost copy would corrupt until refresh) |
+| `PKT_VIDEO` | Mac → iMac | slices of one JPEG for the video rectangle |
+| `PKT_FRAME_END` | Mac → iMac | frame done; newest input seq; active video rectangle |
+| `PKT_FEEDBACK` | iMac → Mac | newest frame applied (flow control) |
+| `PKT_STATS` | iMac → Mac | per-second counters |
+| `PKT_VERIFY` | iMac → Mac | checksums of this frame's slice of tiles |
+| `PKT_INPUT` | iMac → Mac | keyboard/mouse events (only with `--input`) |
+
+---
+
+## Options reference
+
+Host (`G4Bridge.app --args …`, or `HOST_ARGS` for the scripts):
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--source screen\|demo` | demo | real capture of the virtual display, or generated frames |
+| `--demo ui\|static\|video\|input\|drag\|dragvideo` | ui | demo frames (`run-m1.sh`) |
+| `--test-window` | off | animated window on the virtual display: scrolling log, counter, text specimen |
+| `--config FILE` | – | text settings (`tools/g4bridge.conf`), re-read on change |
+| `--aa native\|gray\|subpixel`, `--ui-scale S` | native, 1 | text rendering mode |
+| `--video-fps 60\|30` | 60 | video rectangle: 480×300 at 60, or 720×450 at 30 |
+| `--video-quality Q` | 0.6 | ImageIO JPEG quality (0.6 ≈ q86) |
+| `--video-pixels N` | – | override the video picture budget |
+| `--no-video`, `--no-moves`, `--no-copy`, `--no-scale`, `--no-flow` | – | turn off a mechanism |
+| `--cadence auto\|1\|2\|3` | auto | frame-rate lock while moving: 60/30/20 fps |
+| `--rate MBIT`, `--dgram BYTES`, `--inflight N`, `--trickle N` | 90, 8872, 2, 6 | pacing, datagram size, frames in flight, idle refresh tiles per frame |
+| `--seconds N` | 0 | stop after N seconds (0 = run until the iMac quits) |
+| `--inject` | off | post iMac input as real Mac events (Accessibility) |
+| `--hz`, `--fps`, `--dest IP`, `--data DIR` | | advanced |
+| `--video-debug`, `--dump-frame N --dump-path P` | | debug output (the dump writes a frame to disk; debug only) |
+
+Client (`./client …` on the iMac, or `CLIENT_ARGS`):
+
+| Option | Meaning |
+| :--- | :--- |
+| `--seconds N`, `--snapshot SECS PATH`, `--snapshots N` | timed runs; screen snapshots (PPM) |
+| `--no-jitter-buffer` | show frames as soon as they're ready |
+| `--no-lazy-sync`, `--no-cache-flush`, `--no-verify` | turn off a mechanism, for comparison |
+| `--video-565` | decode video to RGB565, which needs the bundled libjpeg-turbo patch (slower: no SIMD) |
+| `--decoder-prio rt\|N`, `--display-normal`, `--decoder-budget MS` | thread priorities (real-time is the default) |
+| `--input` | capture the iMac's keyboard and mouse (off by the owner's choice) |
+
+`tools/g4bridge.conf` keys:
+- `display_gamma`
+- `sharpen`
+- `dither` (looks bad with motion)
+- `subpixel`, `bgr`, `gamma` (2× modes only)
+
+---
+
+## Diagnostics and testing
+
+- **Per-second logs:**
+  - The client prints judder (new frames, repeated refreshes, skipped frames), a histogram of how many
+    refreshes each frame stayed up, video decode/shown counts, thread CPU, buffer syncs and CPU.
+  - The host prints fps, tiles per frame and their scales, copy ops, moved-window tiles, video size,
+    flow wait, cadence and verify results.
+- **Demo runs:**
+  ```bash
+  tools/run-m1.sh video|drag|dragvideo|ui SECS
+  ```
+  - `video`: full-screen video with grain
+  - `drag`: a dragged window, fast then 1 px/frame, which must never become video
+  - `dragvideo`: a video window held still, then dragged
+- **Scrolling test:**
+  ```bash
+  HOST_ARGS="--test-window --config $PWD/tools/g4bridge.conf" tools/run-screen.sh 20
+  ```
+- **Benchmarks** on the iMac (`bench/`, results in **[bench/RESULTS.md](bench/RESULTS.md)**):
+
+  | Benchmark | What it measures |
+  | :--- | :--- |
+  | `cpubench` | memory, LZ4, colour conversion |
+  | `glbench` | texture paths |
+  | `netbench` | UDP loss, jitter |
+  | `jpegbench [-t]` | ImageIO vs libjpeg-turbo, RGB565 colour check |
+  | `rectbench` | video pipeline |
+  | `gammaq` | the iMac display's gamma/profile |
+
+  **Stop the bridge before benchmarking**; the client's real-time threads skew the numbers.
+- **History and every measurement behind each design decision:** [PLAN.md](PLAN.md).
+
+---
+
+## Measured performance
+
+| Scenario | iMac result |
+| :--- | :--- |
+| Scrolling test window | ~60 new frames/s, 0 repeats in most seconds, 0 drift mismatches |
+| Full-screen video (demo) | 480×300 JPEG at 60 fps, perfect in ~43 of 45 s, ~64% CPU, ~22 KB/frame |
+| Dragged window (demo) | ~4,400 tiles/s copied instead of re-sent, steady 60 fps |
+| Input-to-screen (echo mode) | ~35 ms |
+| Link | 11.86 MB/s, 0% loss at 20–95 Mbit/s (`SO_RCVBUF` 3.5 MB) |
+| G4 memory | `memcpy` 317 MB/s: the binding limit, so the design minimises passes over memory |
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+| :--- | :--- |
+| `sendto: No route to host` at start | Local Network permission. After a rebuild it clears in a few seconds; otherwise toggle G4Bridge in Privacy & Security → Local Network. |
+| `No route to host` mid-session | The link dropped: USB Ethernet adapter reset, cable, or iMac network sleep. Both sides exit by themselves. |
+| `screen capture not available` | Allow G4Bridge under Screen & System Audio Recording. |
+| `could not create virtual display` | Transient after rapid restarts; the host retries. |
+| Whole display at half speed | The Mac captured only ~30–40 fps (a Mac-side slowdown). Check "new captures" in the host log. |
+| Runs die when the Mac sleeps | The scripts run `caffeinate`; run without them and sleep kills the stream. |
+| `Port 8765 is busy` | A dashboard is already running. Open http://127.0.0.1:8765. |
+| Text too thin/heavy | Adjust `display_gamma` in `tools/g4bridge.conf` while running `tools/tune.sh`. |
+| iMac stuck on a black screen | Control-Option-Command-Q, or wait 10 s after the host stops. |
+
+---
+
+## Repository layout
+
+```
+client/client.c        iMac client (Leopard, ppc)
+host/                  Mac host: host.c (frame loop), capture.m (virtual display + capture),
+                       aa.c (colour/text pipeline), jpeg.m (video encoding), menubar.m (menu app),
+                       bundle/ (Info.plists)
+proto/bridge_proto.h   wire protocol (v7)
+tools/                 run-screen.sh, run-m1.sh, tune.sh, g4bridge.conf, dashboard.py/.html,
+                       make-signing-cert.sh, network scripts
+bench/                 iMac and Mac benchmarks, RESULTS.md, data/ (generated frames)
+toolchain/             cross-toolchain build scripts, patches, CMake toolchain file
+third_party/           lz4, libjpeg-turbo 3.2.1 (small local patch: G4BRIDGE-PATCHES.md)
+PLAN.md                milestone history, measurements and reasoning
+HANDOFF.md             short state-of-the-project notes for picking up work
+project_goals_architecture_summary.md   the original brief
+```
+
+`build/` (outputs and logs), the toolchain build, the SDK and the Xcode image aren't in git.
+
+---
+
+## Privacy
+
+- Only the virtual display is captured: the capture filter names that one display.
+- Frames exist in memory only, apart from the explicit debug options (`--dump-frame`, and client
+  snapshots in timed runs).
+- The iMac is LAN-only and never touches the internet.
+- The dashboard listens on `127.0.0.1` only.
+
+---
+
+## Credits and licences
+
+- **LZ4** (Yann Collet), BSD 2-clause: `third_party/lz4`.
+- **libjpeg-turbo** 3.2.1: IJG licence + modified BSD (`third_party/libjpeg-turbo/LICENSE.md`). It has
+  one local patch for native RGB565 byte order, described in `G4BRIDGE-PATCHES.md`.
+- **darwin-xtools** (Iain Sandoe et al.) and **GCC** build the toolchain; see `toolchain/README.md`.
+- Apple's Mac OS X 10.5 SDK and Xcode 3.1.4 are Apple's and aren't included.
