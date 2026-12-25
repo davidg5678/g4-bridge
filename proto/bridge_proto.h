@@ -163,6 +163,11 @@ typedef struct {
     uint16_t len;                /* bytes following this header */
 } VideoHdr;                      /* 22 bytes */
 #define VIDEO_MAX_BYTES (512 * 1024)
+/* Does the slice lie inside the JPEG? (Fields in host byte order.) Written without offset + len,
+   which could wrap around 32 bits and let a bad packet through. */
+static inline int video_slice_ok(const VideoHdr *v) {
+    return v->len <= v->total_len && v->offset <= v->total_len - v->len;
+}
 
 /* PKT_AUDIO: the Mac's system audio, uncompressed (48 kHz stereo 16-bit = 0.19 MB/s, under 2%
    of the link). PktHdr (frame = the video frame being built, n_chunks = 1) + AudioHdr + frames

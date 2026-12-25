@@ -9,20 +9,19 @@ how much each would matter in daily use. Effort: S = an hour or two, M = a sessi
 ## Things you'd notice
 
 ### 1. A bridge that survives hiccups (M, biggest everyday win)
-Today a link drop (seen once: "no route to host" mid-session), a Mac sleep, or quitting either side ends
-the run.
+The bridge survives a Mac sleep since protocol v9. A link drop (seen once: "no route to host"
+mid-session) or quitting either side still ends the run.
 - **iMac:** run the client permanently as a `launchd` agent that waits for the Mac. No ssh is needed to
   start, and it takes the screen when frames arrive and gives it back when they stop.
-- **Mac:** reconnect by itself after a cable blip or a wake from sleep.
-- **Done when:** unplugging the cable for 10 s, or sleeping and waking the Mac, brings the picture back
-  without touching anything.
+- **Mac:** reconnect by itself after a cable blip.
+- **Done when:** unplugging the cable for 10 s brings the picture back without touching anything.
 
 ### 2. Cursor as an overlay (M, optional)
 The pointer is currently part of the captured picture, so it moves at the frame rate and with the
 frame's delay.
 - Send its position and shape separately, and have the iMac draw it on top at every refresh.
 - That makes it snappier, and moving the mouse would cost no picture updates.
-- The user said the pointer feels fine today.
+- The pointer already feels fine in daily use.
 
 ### 3. Dragging a playing video (M, niche)
 Video mode switches off while a video window moves; the content changes as it moves, so it can't be
@@ -39,10 +38,10 @@ packing to 2vuy costs the saving back).
   GeForce convert YCbCr→RGB in hardware. `bench/RESULTS.md` §4 shows the 2vuy client-storage path works.
 - **Benchmark it first** with `rectbench`/`jpegbench` before changing the bridge.
 
-### 5. Text weight (S, the user's decision)
+### 5. Text weight (S, a matter of taste)
 First, judge the gamma 1.8 correction by eye. If text still looks lighter than Leopard's own rendering,
 macOS's font smoothing (stem darkening, `defaults -currentHost write -g AppleFontSmoothing`) would make
-strokes heavier. It's a global setting on the user's Mac, so ask first.
+strokes heavier. It's a global macOS setting, so the bridge shouldn't change it by itself.
 
 ## Smoothness under heavy load
 
@@ -64,8 +63,11 @@ and ScreenCaptureKit's capture aren't included, and the jitter buffer can add up
 
 ## Housekeeping
 
-### 9. Off-machine backup: done 2026-11-25
-Pushed to a private GitHub repository (`origin`). History was checked for personal details first.
+### 9. Keep the iMac awake while bridging (S)
+The bridge doesn't count as user activity, so the iMac's Energy Saver can put it to sleep mid-session.
+- **Idea:** while frames arrive, the client calls `UpdateSystemActivity(UsrActivity)` about every 30 s. That
+  keeps the iMac and its display awake only while bridging, and changes no settings.
+- **Until then:** turn off sleep in the iMac's Energy Saver settings.
 
 ### 10. Automated regression test (S–M)
 `make test`: run the demo suite (`video`, `drag`, `dragvideo`, the scrolling test window) and check:

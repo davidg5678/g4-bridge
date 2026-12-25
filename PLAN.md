@@ -1,6 +1,9 @@
-# iMac G4 Display Bridge — Build & Bring-up Plan
+# iMac G4 Display Bridge: development log
 
-## Decision: target Mac OS X 10.5.8 (Leopard), not 10.2.8 — CONFIRMED by user 2026-11-24
+Written as the work happened, so early sections are plans and some were later overtaken. The current state is
+in [README.md](README.md); what's left is in [ROADMAP.md](ROADMAP.md).
+
+## Decision: target Mac OS X 10.5.8 (Leopard), not 10.2.8 (decided 2026-11-24)
 
 (The iMac reports 10.5.9, build 9L31b — later than the last public 10.5.8; binaries built against the 10.5 SDK run on it.)
 
@@ -13,7 +16,7 @@ The usual worry about Leopard is that it costs more CPU and RAM. The client will
 | `GL_APPLE_client_storage`, rectangle textures, `GL_APPLE_ycbcr_422` | Partial or older drivers | Yes, with the most mature GeForce4 MX drivers |
 | Profiling AltiVec and latency | Old CHUD at best | Shark (CHUD), DTrace, gdb 6.3 (Xcode 3.1.4) |
 | SSH from a modern Mac | OpenSSH 3.4: needs dh-group1, ssh-dss, CBC ciphers | OpenSSH 5.x: needs only `+ssh-rsa` |
-| VNC for me | Needs a third-party server (OSXvnc) | Built-in Screen Sharing |
+| VNC | Needs a third-party server (OSXvnc) | Built-in Screen Sharing |
 | `kqueue`, modern pthreads and sockets | No kqueue (added in 10.3) | Yes |
 
 **`GL_APPLE_ycbcr_422` could matter a lot.** The GeForce4 MX can convert YCbCr 4:2:2 to RGB in hardware as it samples the texture. The G4 would then only expand 4:2:0 to 4:2:2 (cheap AltiVec work, or none if we send 4:2:2 for video tiles) and skip a full RGB conversion on the CPU. Phase 2 benchmarks will check this.
@@ -22,24 +25,24 @@ Keep the 10.2.8 partition untouched. If we later want to compare, the client is 
 
 ---
 
-## Phase 0 — Access & recon (needs you)
-1. **You provide:** the iMac's IP on the direct link, a username, and booting it into 10.5.8. Turn on Remote Login and Screen Sharing. Set up auto-login so GUI apps can launch into the console session over SSH.
-2. I add a `~/.ssh/config` entry (`HostKeyAlgorithms +ssh-rsa`, `PubkeyAcceptedAlgorithms +ssh-rsa`) and install a key. Static IPs on the direct cable, e.g. Mac `10.42.0.1`, iMac `10.42.0.2`.
+## Phase 0 — Access & recon
+1. Boot the iMac into 10.5.8 with an IP on the direct link. Turn on Remote Login and Screen Sharing. Set up auto-login so GUI apps can launch into the console session over SSH.
+2. Add a `~/.ssh/config` entry (`HostKeyAlgorithms +ssh-rsa`, `PubkeyAcceptedAlgorithms +ssh-rsa`) and install a key. Use static IPs on the direct cable, e.g. Mac `10.42.0.1`, iMac `10.42.0.2`.
 3. Recon over SSH: `system_profiler` (RAM, VRAM, Xcode present?), OS build, and a small GL tool to dump the extension list and max texture size. Check whether `/Developer/SDKs/MacOSX10.5.sdk` is there (Xcode 3.1.x).
 4. Slim Leopard down: disable Spotlight (`mdutil -a -i off`), Dashboard, Time Machine and unneeded launch agents.
 
 ## Phase 1 — Cross-toolchain on Apple Silicon
 Goal: from the Mac, `make client` produces a ppc Mach-O binary that runs on the iMac.
 
-- **Sysroot:** copy `/Developer/SDKs/MacOSX10.5.sdk` straight off the iMac with `rsync`. If Xcode isn't installed there, use the SDK from an Xcode 3.1.4 dmg, which you'd need to download from Apple Developer.
-- **Linker/assembler:** a ppc-capable ld64 and `as`, built natively for arm64. Modern Apple ld64 and LLVM lld can't link PPC Mach-O, so this has to be an older ld64/cctools that still has ppc (cctools-port's older tags, or the ld64 line used by the legacy-PPC GCC projects). I'll verify which builds cleanly.
+- **Sysroot:** copy `/Developer/SDKs/MacOSX10.5.sdk` straight off the iMac with `rsync`. If Xcode isn't installed there, use the SDK from an Xcode 3.1.4 dmg, downloaded from Apple Developer.
+- **Linker/assembler:** a ppc-capable ld64 and `as`, built natively for arm64. Modern Apple ld64 and LLVM lld can't link PPC Mach-O, so this has to be an older ld64/cctools that still has ppc (cctools-port's older tags, or the ld64 line used by the legacy-PPC GCC projects). To verify: which builds cleanly.
 - **Compiler:** FSF GCC configured `--target=powerpc-apple-darwin9 --with-sysroot=…`, C only, with AltiVec (`-maltivec -mcpu=7450`). Iain Sandoe maintains Darwin PPC support upstream. Install under `toolchain/prefix/`, with scripts in `toolchain/` so it's reproducible.
 - **Fallback A:** native build on the iMac over SSH: `rsync` the sources, then `make` with Xcode's gcc 4.2. A few thousand lines of C compiles in seconds on the G4, so this is fine for development even though it's slower than cross-compiling.
 - **Fallback B:** run the cross GCC as `distccd` on the Mac. Xcode 3 on the iMac has distcc built in, so it would hand compiles to the Mac and link locally.
 - **Acceptance:** cross-built hello, pthread, AltiVec and OpenGL test binaries all run on the iMac.
 
 ## Phase 2 — Deploy loop & G4 benchmarks (before building the protocol)
-- `make deploy run`: `rsync` the binary, launch it in the console GUI session over SSH, stream stdout/stderr back, and grab `screencapture` over SSH so I can check the screen without VNC. VNC is the backup.
+- `make deploy run`: `rsync` the binary, launch it in the console GUI session over SSH, stream stdout/stderr back, and grab `screencapture` over SSH to check the screen without VNC. VNC is the backup.
 - Microbenchmarks on the G4, which decide the design:
   - memcpy and AltiVec bandwidth
   - `glTexSubImage2D` MB/s and Mpx/s: BGRA 8888_REV vs 565 vs `ycbcr_422`, with and without client_storage plus texture_range, tile sizes 64 vs 128 vs full-row strips
@@ -54,7 +57,7 @@ Changes to the original goals-doc design that the measurements force:
 - **RGB565 on the wire and in VRAM, not YCbCr 4:2:0**: zero conversion on the G4, fastest GL path (7 ms full frame), compresses as well as 4:2:0 on photos. 2vuy via `GL_YCBCR_422_APPLE` + `GL_UNSIGNED_SHORT_8_8_REV_APPLE` (the correct order on PPC) kept as a fallback for video tiles.
 - **Dirty tiles via plain glTexSubImage2D**; client storage re-DMAs the whole texture on any change on this driver, so use it only for mostly-dirty frames.
 - **Receive thread: THREAD_TIME_CONSTRAINT_POLICY + ~3.5 MB SO_RCVBUF**: 0% loss to 95 Mbit/s and ≤3.4 ms worst gap; without it, 100 ms stalls.
-- Host app will need the user's **Local Network** approval (and Screen Recording, scoped to the virtual display).
+- The host app needs **Local Network** approval (and Screen Recording, scoped to the virtual display).
 - Network is LAN-only since 2026-11-24: Mac en8 192.168.2.1 ↔ iMac 192.168.2.3, Internet Sharing off, no DNS (RTT p50 0.8 ms).
 
 ## Phase 3 — Milestones from the goals doc, built on the measured numbers
@@ -157,47 +160,46 @@ The doc's "< 5 ms round-trip feel" holds only for the pointer, which is drawn lo
 
 - **Virtual display:** a 1440×900 @ 60 Hz display, "iMac G4 (G4Bridge)", created with the private `CGVirtualDisplay` API (same as DeskPad and BetterDisplay; checked present at runtime). macOS placed it left of the main screen. It exists only while G4Bridge runs.
 - **Capture:** ScreenCaptureKit captures *only that display* (the content filter names it), BGRA → big-endian RGB565 in memory, no cursor (the iMac draws its own), nothing written to disk. Idle frames are skipped.
-- **Permissions:** Screen Recording for G4Bridge (granted by the user 2026-11-24) and Local Network. Both survive rebuilds thanks to the self-signed certificate.
+- **Permissions:** Screen Recording for G4Bridge (granted 2026-11-24) and Local Network. Both survive rebuilds thanks to the self-signed certificate.
 - **Verified with `--test-window`** (an animated AppKit window on the virtual display: counter, clock, moving box, scrolling log):
   - The iMac shows the virtual display, menu bar included, at ~60 fps with 0 drops.
   - ~20 tiles/frame, 0.43 MB/s. Scroll copies cover the log panel (~6,400 rows/frame), so the text stays sharp.
   - With `--no-copy`, the same panel exceeds the budget and goes to 1/2 resolution, which shows why copies matter.
 - **Seen once each, transient:** single-row glitches in scrolling text, and comb-edged moving box edges. Neither reappeared in later snapshots. Most likely tearing from tile writes landing while the GPU reads AGP memory.
 
-**Injection works** (Accessibility for G4Bridge granted by the user 2026-11-24). The iMac's synthetic input (`SYNTH=9 HOST_ARGS="--test-window --inject" tools/run-screen.sh`) reached the focused test window on the virtual display. It showed "keys received: hello g4 hello g4 hello g4 he" and the clicks, and the iMac displayed it.
+**Injection works** (with Accessibility allowed for G4Bridge). The iMac's synthetic input (`SYNTH=9 HOST_ARGS="--test-window --inject" tools/run-screen.sh`) reached the focused test window on the virtual display. It showed "keys received: hello g4 hello g4 hello g4 he" and the clicks, and the iMac displayed it.
 
-To keep injected keys out of the user's apps, in injection runs the test window activates G4Bridge and makes itself the key window.
+To keep injected keys out of other apps, in injection runs the test window activates G4Bridge and makes itself the key window.
 
 **Correctness tooling:** `PKT_VERIFY`. Every 60 frames the client checksums all 345 tile slots right after applying a frame; the host compares them with its model for that frame. Results:
 - ui demo, real capture, scroll copies and injection: **0 mismatched tiles** across every check. The iMac's memory is bit-exact with the host's model.
 - The notched rows on moving edges were therefore not drift. A one-frame dump of the host's captured frame (`--dump-frame N --dump-path P`, debug only) was clean too.
 - The cause is the client drawing a half-applied frame: tiles written while the GPU reads that memory, or a frame's copies visible without its tiles.
-- **First fix, insufficient:** wait (capped at 4 ms) while the decoder is mid-frame. I wrongly called the notches "gone" based on a few snapshots. The user still saw them on the real screen; snapshots sample single instants and can't prove an intermittent artifact is absent.
+- **First fix, insufficient:** wait (capped at 4 ms) while the decoder is mid-frame. The notches looked gone in a few snapshots but were still visible on the real screen; snapshots sample single instants and can't prove an intermittent artifact is absent.
 - **Second fix, by construction:** the client **double-buffers** tile memory. The GPU draws only from the front copy. The decoder writes the back copy, copies included. The display swaps right after the GPU fence, and the decoder then syncs the tiles it changed into the other copy. When behind, it coalesces up to 3 frames per swap.
 - **Cost:** ~7,000 tiles/s synced in the test-window run (each scroll copy touches the whole log panel), iMac CPU 63–67% vs ~45–50%. It could be trimmed by replaying copy ops on the other copy instead of syncing whole tiles.
-- **Result:** the user confirmed the box edges look good.
+- **Result:** the box edges look good on the real screen.
 
-**Scrolling judder** (user: "a different kind of flicker"). Each stage was measured, and each had its own cause:
+**Scrolling judder.** Each stage was measured, and each had its own cause:
 - **Source:** the host resampled captures on its own 60 Hz clock, so frames were sent twice or skipped (scroll steps of 0 and 4 px). The test window animated on an NSTimer, and `minimumFrameInterval` = 1/60 dropped early frames. Fixed: one host frame per captured frame, the test window on a display link, interval 1/120. Every frame now steps exactly 2 px.
 - **iMac, double buffering:** the decoder waited for each swap (~500 ms/s idle), so frames bunched up (49–53 swaps/s).
   - Triple buffering removed the wait, but the display then missed refreshes (54 fps). Redrawing all 345 tiles made the GPU fetch the whole screen over AGP (~11 ms), and the decoder now competed for memory bandwidth.
   - Fixed: draw only when a new frame is ready, and only the tiles that changed, onto a preserved back buffer (`kCGLPFABackingStore`). Now 58–60 swaps/s, 0–1 frames superseded/s, 0 drift mismatches.
 - **Cost:** iMac CPU ~70% on the test window, mostly syncing the 3 copies. Each scroll copy marks the whole panel changed.
-- **Status:** awaiting the user's visual check.
 
-**Menu bar flicker** (reported by the user): the captured frames' top tile row changes only 0–4 tiles/s and never reverts to a recent state, so it isn't in the source. To be confirmed whether it was the iMac (tearing, which double buffering addresses) or the Mac's own menu bar.
+**Menu bar flicker** (seen on the iMac): the captured frames' top tile row changes only 0–4 tiles/s and never reverts to a recent state, so it isn't in the source. To be confirmed whether it was the iMac (tearing, which double buffering addresses) or the Mac's own menu bar.
 
-**Input capture:** turned off at the user's request (2026-11-24). The client's input forwarding is now opt-in (`--input`); don't run `--inject` or the synthesizer unless the user re-enables it.
+**Input capture:** off by default since 2026-11-24. The client's input forwarding is opt-in (`--input`), and so is the host's `--inject`.
 
 **Latency caveat:** in screen mode, "input-to-screen" (~45–50 ms) runs only until the first frame the host sent *after receiving* the input. The app's redraw and ScreenCaptureKit's capture (typically 1–2 more frames) aren't included yet. Measuring the true end-to-end figure needs the effect detected in the captured frames.
 
 ## Text quality (2026-11-24, branch `text-quality`)
-User feedback on the double-buffered stream:
+Judged on the real screen, with the double-buffered stream:
 - Box edges: good.
-- Menu bar flicker: "pretty much fixed". Most likely caused by full-screen redraws contending for the memory bus, which changed-tile drawing removed.
+- Menu bar flicker: nearly gone. Most likely caused by full-screen redraws contending for the memory bus, which changed-tile drawing removed.
 - Scrolling: good enough, with slight remaining jitter. Likely from the 60.00 Hz source vs the iMac's 59.93 Hz refresh, plus arrival jitter.
 
-Then: "make text crisper on the G4 LCD; maybe UI scaling."
+Next goal: crisper text on the G4 LCD, and maybe UI scaling.
 
 - **`host/aa.c` pipeline** (in the capture callback):
   - area resampling from any capture size;
@@ -213,7 +215,7 @@ Then: "make text crisper on the G4 LCD; maybe UI scaling."
 **Comparison on the iMac** (static specimen, so snapshots are fair here):
 - Native is crispest. **Native + sharpen 0.5** is slightly firmer still.
 - 2× greyscale and 2× subpixel look smoother and bolder but softer: strokes no longer land on the pixel grid. Subpixel adds colour fringes.
-- The 2× pipeline costs ~26 ms/frame in plain C (too slow for 60 fps; the iMac presented ~35 fps). Optimize it only if the user prefers a 2× mode; native costs ~3–8 ms.
+- The 2× pipeline costs ~26 ms/frame in plain C (too slow for 60 fps; the iMac presented ~35 fps). Optimize it only if a 2× mode is wanted; native costs ~3–8 ms.
 
 ## Scrolling jitter (2026-11-24, branch `text-quality`)
 Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a refresh with no new frame).
@@ -246,7 +248,7 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **Not yet tested:** real video playback on the bridge display, and the cursor on the real screen.
 
 ### Follow-ups (2026-11-24, late)
-- **Row artifacts (user report: short horizontal rows that appear and later vanish).** The drift check stayed at 0 mismatches through ~500 real-use passes, so tile memory was right; the GPU was reading stale data. Likely cause: the GPU reads tile memory over AGP straight from RAM, while the decoder's writes can sit in the G4's write-back caches (32-byte lines = 16 pixels of a row). Fix: `dcbst` every slot written for a frame before queueing it, and video pictures after decoding. Costs ~1 ms decoder time per scrolling frame; `--no-cache-flush` turns it off. **Confirmed by the user: the rows are gone.**
+- **Row artifacts (short horizontal rows that appear and later vanish).** The drift check stayed at 0 mismatches through ~500 real-use passes, so tile memory was right; the GPU was reading stale data. Likely cause: the GPU reads tile memory over AGP straight from RAM, while the decoder's writes can sit in the G4's write-back caches (32-byte lines = 16 pixels of a row). Fix: `dcbst` every slot written for a frame before queueing it, and video pictures after decoding. Costs ~1 ms decoder time per scrolling frame; `--no-cache-flush` turns it off. **Confirmed on the real screen: the rows are gone.**
 - **Faster switch to video:** tiles changed in each of the last 5 frames, no scroll in the last second, box stable 3 frames (~0.13 s, was ~0.23 s).
   - A 3-frame version took the test window (scrolling log + animations) for video. Inside a video region scroll copies stop, so it stayed video and fell to 30 fps. Hence the scroll memory.
 - **Pixel-exact video rectangle:** trimmed to the pixels that change (accumulated over 15 frames). Tiles partly covered are sent sharp when their outside part changes, and the client redraws the picture over them. FrameEnd carries the active rectangle, so a late picture never covers fresh tiles.
@@ -254,7 +256,7 @@ Test window scrolling 2 px/frame, 25 s runs, client judder lines (repeats = a re
 - **Auto-exit:** the host exits after 5 s without client packets (6 s measured), and the client after 10 s without host packets (11 s measured). `tools/run-screen.sh` without seconds runs until you quit, with no snapshot. Quitting on the iMac now cleans up the Mac side at once.
 
 ### Video detection vs dragged windows (2026-11-24, late)
-User: dragging windows got bad after the faster switch, though video was good. The 3-frame, ±1-tile box check accepted a slowly dragged window.
+Dragging windows got worse after the faster switch, though video was good. The 3-frame, ±1-tile box check accepted a slowly dragged window.
 - **Entry now needs:** the largest 8-connected cluster of tiles changing in each of the last 5 frames, no scroll there in the last second, ≥24 tiles filling half its box. The changed area's edges must stay within 3 px for 6 frames, about 0.18 s.
   - Edges come from per-column/per-row change counts; columns or rows under a quarter of the busiest are ignored, so a nearby counter, clock or pointer doesn't move them.
 - **Exit:** at once when both opposite edges move for 2 frames (a dragged video window), else after 5 quiet frames (was 15).
@@ -272,7 +274,7 @@ User: dragging windows got bad after the faster switch, though video was good. T
 - **libjpeg memory backend in the client caches freed blocks.** Plain malloc faulted in fresh pages for every picture.
 - **Fixed:** a video candidate could never restart on a box remembered from before.
 - **Live dashboard:** `python3 tools/dashboard.py`, then http://127.0.0.1:8765. It reads the live logs; local only.
-- **A user run ended with "no route to host" mid-session**, a link drop rather than a rebuild. Both sides exited by themselves as designed.
+- **One run ended with "no route to host" mid-session**, a link drop rather than a rebuild. Both sides exited by themselves as designed.
 
 ## Repo layout
 ```

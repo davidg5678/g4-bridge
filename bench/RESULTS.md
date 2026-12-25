@@ -106,7 +106,7 @@ Removing the bridge cut median RTT by about 0.4–0.5 ms. What remains is the wi
 ## Leopard / environment gotchas found
 - `posix_memalign` doesn't exist before 10.6; use `valloc` (page-aligned).
 - `SO_RCVBUF` requests near `kern.ipc.maxsockbuf` fail silently unless the return value is checked.
-- **macOS Local Network privacy (on the modern Mac)** blocks unapproved third-party binaries from reaching 192.168.2.x (`No route to host`). Apple's own binaries are allowed, so the Mac side of the net test used `/usr/bin/python3` (`tools/netblast.py`). The real host app will need the user's one-time Local Network approval.
+- **macOS Local Network privacy (on the modern Mac)** blocks unapproved third-party binaries from reaching 192.168.2.x (`No route to host`). Apple's own binaries are allowed, so the Mac side of the net test used `/usr/bin/python3` (`tools/netblast.py`). The real host app will need a one-time Local Network approval.
 
 ## 6. JPEG video frames and one video rectangle (2026-11-24, iMac otherwise idle, bridge stopped)
 

@@ -814,7 +814,7 @@ static void *receive_thread(void *arg) {
                 v.x = ntohs(v.x); v.y = ntohs(v.y); v.w = ntohs(v.w); v.h = ntohs(v.h);
                 v.jw = ntohs(v.jw); v.jh = ntohs(v.jh); v.total_len = ntohl(v.total_len);
                 v.offset = ntohl(v.offset); v.len = ntohs(v.len);
-                if (v.total_len > VIDEO_MAX_BYTES || v.offset + v.len > v.total_len || sizeof h + sizeof v + v.len > (size_t)n ||
+                if (v.total_len > VIDEO_MAX_BYTES || !video_slice_ok(&v) || sizeof h + sizeof v + v.len > (size_t)n ||
                     !v.jw || !v.jh || v.jw > VIDEO_MAX_W || v.jh > VIDEO_MAX_H || v.x + v.w > FB_W || v.y + v.h > FB_H) {
                     rx.bad_packets++;
                 } else {

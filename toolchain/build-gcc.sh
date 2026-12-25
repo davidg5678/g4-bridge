@@ -20,17 +20,23 @@ mkdir -p "$P/$TGT/bin"
 for t in ar ranlib nm as ld strip lipo otool libtool install_name_tool size strings; do
   ln -sf $t "$P/bin/$TGT-$t"; ln -sf ../../bin/$t "$P/$TGT/bin/$t"
 done
-export PATH="$P/bin:$PATH"
+# Last in PATH: prefix/bin also has plain ar, ranlib and ld, which must not replace the Mac's own
+# for GCC's host-side libraries (they reject arm64 objects). The powerpc-* names are only here.
+export PATH="$PATH:$P/bin"
 B=$T/build/gcc-cross; mkdir -p "$B"; cd "$B"
 # The configure probe runs `as` for the host's default arch, which accepts
 # .macosx_version_min; cctools' ppc assembler does not. Force it off.
-gcc_cv_as_mmacosx_version_min=no \
+# Exported because gcc/configure runs later, from make.
+export gcc_cv_as_mmacosx_version_min=no
 "$T/src/gcc-$V/configure" --target=$TGT --prefix="$P" --with-sysroot="$SDK" \
   --with-as="$P/bin/as" --with-ld="$P/bin/ld" --enable-languages=c,c++ \
   --disable-multilib --disable-nls --disable-bootstrap --with-system-zlib \
   --with-cpu=7450 --with-gmp=/opt/homebrew --with-mpfr=/opt/homebrew \
   --with-mpc=/opt/homebrew --with-isl=/opt/homebrew
 N=$(sysctl -n hw.ncpu)
-make -j$N all-gcc && make install-gcc
-make -j$N all-target-libgcc && make install-target-libgcc
+# Separate lines: set -e doesn't stop on a failure inside "a && b".
+make -j$N all-gcc
+make install-gcc
+make -j$N all-target-libgcc
+make install-target-libgcc
 echo "done: $P/bin/$TGT-gcc"

@@ -24,8 +24,18 @@ What it does today:
 | Sound | All of the Mac's audio (the Mac's speakers muted meanwhile), uncompressed 48 kHz stereo, played on the iMac ~90 ms behind to match the picture |
 | Correctness | A built-in drift check compares the iMac's memory with the Mac's model every second |
 
-Input forwarding from the iMac's keyboard and mouse exists, but it's **off** by the owner's choice
+Input forwarding from the iMac's keyboard and mouse exists, but it's **off by default**
 (see [Input](#input-forwarding-off-by-default)).
+
+> **Before you start:**
+> - **Tested on one pair of machines only:** the iMac above and one Apple Silicon MacBook. The screen size
+>   is fixed at 1440×900. [ROADMAP.md](ROADMAP.md#portability-other-imacs-and-macs) says what other Macs
+>   would need.
+> - **It uses private Apple APIs** (the virtual display, and the audio permission check). A macOS update
+>   can break it.
+> - **The traffic is neither encrypted nor authenticated.** Use a direct cable, not a shared network.
+>   See [Security](#security).
+> - **You build it yourself,** including a cross-compiler and an SDK extracted from Apple's Xcode 3.1.4.
 
 ---
 
@@ -42,6 +52,7 @@ Input forwarding from the iMac's keyboard and mouse exists, but it's **off** by 
 - [Troubleshooting](#troubleshooting)
 - [Repository layout](#repository-layout)
 - [Privacy](#privacy)
+- [Security](#security)
 - [Credits and licences](#credits-and-licences)
 
 ---
@@ -83,31 +94,110 @@ Arrange the new **"iMac G4 (G4Bridge)"** display in System Settings → Displays
 
 There's no router, DNS or internet for the iMac; it stays offline.
 
-- The Mac reaches the iMac as `ssh imac`, with an RSA key and `+ssh-rsa`, because Leopard ships OpenSSH 5.2.
-- `~/.ssh/config` uses `ControlMaster`, so repeated `ssh`/`rsync` calls are fast.
+- The Mac reaches the iMac as `ssh imac`; see [Connect the two Macs](#2-connect-the-two-macs).
 - Leopard has no `pkill`/`pgrep`; use `ps -axo pid,command | grep …`.
 
 ---
 
 ## First-time setup
 
-### 1. Cross toolchain (Mac → PowerPC Leopard)
+### 1. What you need
 
-`toolchain/` builds **GCC 14.3** with darwin-xtools/ld64 for `powerpc-apple-darwin9` on Apple Silicon.
-This needed patches for 16 KB host pages. The SDK comes from Apple's Xcode 3.1.4 DVD image
-(`xcode314_2809_developerdvd.dmg`; not redistributable, so it isn't in git).
-See **[toolchain/README.md](toolchain/README.md)**.
+- **On the Mac:** Apple Silicon and Xcode or its command line tools (`xcode-select --install`). macOS 14.2
+  or later is best: sound with the Mac's speakers muted needs it.
+- **Homebrew packages** (the GCC build looks for them in `/opt/homebrew`):
+  ```bash
+  brew install cmake gmp mpfr libmpc isl imagemagick pillow rsync
+  ```
+- **On the iMac:** Mac OS X 10.5 Leopard. It doesn't need Xcode.
+- **From Apple:** the Xcode 3.1.4 disk image, `xcode314_2809_developerdvd.dmg`, from Apple's developer
+  downloads (needs an Apple account). It isn't redistributable, so it isn't in this repository.
+- A USB Ethernet adapter if your Mac has no port, and an Ethernet cable.
+
+### 2. Connect the two Macs
+
+**Addresses.** Connect the cable, then set the Ethernet interface by hand (**Configure IPv4: Manually**, no
+router) on each machine:
+
+| | IP address | Subnet mask |
+| :--- | :--- | :--- |
+| Mac (System Settings → Network) | `192.168.2.1` | `255.255.255.0` |
+| iMac (System Preferences → Network) | `192.168.2.3` | `255.255.255.0` |
+
+The host sends to `192.168.2.3` unless you pass `--dest IP` in `HOST_ARGS`. If your home network already
+uses `192.168.2.x`, choose another range and use it throughout.
+
+**SSH.** On the iMac, turn on **System Preferences → Sharing → Remote Login**. The scripts expect the
+name `imac` and a login without a password. Leopard's OpenSSH 5.2 only accepts older RSA signatures, so on
+the Mac make a key just for it:
+
+```bash
+ssh-keygen -t rsa -b 3072 -f ~/.ssh/imac_rsa
+```
+
+Add this to `~/.ssh/config`, with your account name on the iMac:
+
+```
+Host imac
+    HostName 192.168.2.3
+    User YOUR_IMAC_USERNAME
+    IdentityFile ~/.ssh/imac_rsa
+    HostKeyAlgorithms +ssh-rsa
+    PubkeyAcceptedAlgorithms +ssh-rsa
+    ConnectTimeout 60
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
+
+`+ssh-rsa` allows the old signatures for this host only. `ControlMaster` keeps one connection open, because
+a new login can take 30 s while Leopard waits for a DNS answer that never comes.
+
+If you give the key a passphrase, add it to your keychain with `ssh-add --apple-use-keychain ~/.ssh/imac_rsa`, so
+the scripts can use it without asking.
+
+Install the key (asks for the iMac password once), then check that it works without one:
+
+```bash
+cat ~/.ssh/imac_rsa.pub | ssh imac 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+```
+
+```bash
+ssh -o BatchMode=yes imac sw_vers
+```
+
+**Stay logged in on the iMac.** The client draws on the console user's screen, so log in there with the same
+account.
+
+**Turn off the iMac's sleep** in System Preferences → Energy Saver, for both computer and display. The bridge
+doesn't count as activity, so otherwise the iMac goes to sleep in the middle of a session.
+
+### 3. Cross toolchain (Mac → PowerPC Leopard)
+
+`toolchain/` builds **GCC 14.3** with darwin-xtools/ld64 for `powerpc-apple-darwin9` on Apple Silicon. First
+extract the 10.5 SDK from the Xcode image, following
+**[toolchain/README.md](toolchain/README.md#1-extract-the-sdk)**. Then:
+
+```bash
+toolchain/build-xtools.sh           # assembler, linker, ar, ...
+```
+
+```bash
+toolchain/build-gcc.sh              # downloads and builds GCC
+```
 
 All iMac binaries use:
 `-mcpu=7450 -maltivec -mmacosx-version-min=10.5 -static-libgcc`.
 
-### 2. Benchmark and demo frames
+### 4. Benchmark and demo frames
+
+The build copies these into the app, so make them before running `make`.
 
 ```bash
 bench/data/make_frames.sh           # needs ImageMagick and Pillow; writes code.argb, photo.argb
 ```
 
-### 3. Code-signing identity (keeps macOS permissions across rebuilds)
+### 5. Code-signing identity (keeps macOS permissions across rebuilds)
 
 ```bash
 tools/make-signing-cert.sh          # self-signed "G4Bridge Local Signing" in the login keychain
@@ -122,14 +212,14 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -l "G4Bridge 
 This lets any program running as you sign with this key silently. Macs tie G4Bridge's Screen Recording
 and Local Network permissions to this certificate, so weigh that before running it.
 
-### 4. Build and deploy
+### 6. Build and deploy
 
 ```bash
 make            # build/ppc/* (iMac) and build/host/*.app (Mac); also builds libjpeg-turbo via CMake
 make deploy     # rsync the iMac binaries to imac:bridge/
 ```
 
-### 5. macOS permissions for G4Bridge (asked on first run)
+### 7. macOS permissions for G4Bridge (asked on first run)
 
 - **Screen & System Audio Recording**: to capture the virtual display, and only that display.
 - **Local Network**: to send to the iMac.
@@ -220,8 +310,8 @@ speaker. Stopping the bridge brings them back.
 ### Input forwarding (off by default)
 
 The client can capture the iMac's keyboard and mouse and send them to the Mac (`--input`), and the host
-can post them as real events (`--inject`, which needs Accessibility). The owner turned input capture
-**off**, so normal runs use neither. Use the Mac's own keyboard and trackpad. The Mac's pointer is drawn
+can post them as real events (`--inject`, which needs Accessibility). Both are **off by default**; read
+[Security](#security) before turning on `--inject`. Normally, use the Mac's own keyboard and trackpad. The Mac's pointer is drawn
 into the picture whenever `--inject` is off.
 
 ---
@@ -365,7 +455,7 @@ Client (`./client …` on the iMac, or `CLIENT_ARGS`):
 | `--video-565` | decode video to RGB565, which needs the bundled libjpeg-turbo patch (slower: no SIMD) |
 | `--decoder-prio rt\|N`, `--display-normal`, `--decoder-budget MS` | thread priorities (real-time is the default) |
 | `--no-audio`, `--audio-delay MS` | no sound; audio buffer/delay (default 90 ms) |
-| `--input` | capture the iMac's keyboard and mouse (off by the owner's choice) |
+| `--input` | capture the iMac's keyboard and mouse (off by default) |
 
 `tools/g4bridge.conf` keys:
 - `display_gamma`
@@ -428,6 +518,7 @@ Client (`./client …` on the iMac, or `CLIENT_ARGS`):
 | :--- | :--- |
 | `sendto: No route to host` at start | Local Network permission. After a rebuild it clears in a few seconds; otherwise toggle G4Bridge in Privacy & Security → Local Network. |
 | `No route to host` mid-session | The link dropped: USB Ethernet adapter reset, cable, or iMac network sleep. Both sides exit by themselves. |
+| The iMac goes to sleep mid-session | Known issue: the bridge doesn't count as user activity on the iMac. Turn off computer and display sleep in its Energy Saver settings. |
 | `screen capture not available` | Allow G4Bridge under Screen & System Audio Recording. |
 | `could not create virtual display` | Transient after rapid restarts; the host retries. |
 | Whole display at half speed | The Mac captured only ~30–40 fps (a Mac-side slowdown). Check "new captures" in the host log. |
@@ -452,8 +543,8 @@ tools/                 run-screen.sh, run-m1.sh, tune.sh, g4bridge.conf, dashboa
 bench/                 iMac and Mac benchmarks, RESULTS.md, data/ (generated frames)
 toolchain/             cross-toolchain build scripts, patches, CMake toolchain file
 third_party/           lz4, libjpeg-turbo 3.2.1 (small local patch: G4BRIDGE-PATCHES.md)
-PLAN.md                milestone history, measurements and reasoning
-HANDOFF.md             short state-of-the-project notes for picking up work
+LICENSE, THIRD_PARTY_NOTICES.md   MIT, and the licences of bundled code
+PLAN.md                development log: milestones, measurements and reasoning
 ROADMAP.md             room for improvement, prioritised
 project_goals_architecture_summary.md   the original brief
 ```
@@ -472,7 +563,25 @@ project_goals_architecture_summary.md   the original brief
 
 ---
 
+## Security
+
+The protocol is built for two machines joined by one cable, and trusts everything on it.
+
+- **No encryption:** the picture and the Mac's sound cross the wire in the clear.
+- **No authentication:** both sides accept packets from any sender on UDP ports 47100 (iMac) and 47101
+  (Mac), on every network interface. Anyone who can reach those ports could draw on the iMac or disturb a
+  session.
+- **`--inject` is the risky one.** It posts received input packets as real keyboard and mouse events, so
+  anyone who can reach port 47101 could then control the Mac. Use it only while the Mac is on no other
+  network.
+- Leopard has had no security updates for many years. Keep the iMac off the internet.
+
+---
+
 ## Credits and licences
+
+G4 Bridge is under the **MIT licence** ([LICENSE](LICENSE)). Bundled code and the toolchain patches keep
+their own licences, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 - **LZ4** (Yann Collet), BSD 2-clause: `third_party/lz4`.
 - **libjpeg-turbo** 3.2.1: IJG licence + modified BSD (`third_party/libjpeg-turbo/LICENSE.md`). It has

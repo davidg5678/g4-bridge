@@ -2,6 +2,33 @@
 
 `prefix/bin/powerpc-apple-darwin9-gcc` builds G4 binaries for the iMac on this Mac.
 
+## 1. Extract the SDK
+
+Run this in the repository's top folder, with Apple's `xcode314_2809_developerdvd.dmg` there too. It opens
+the image read-only and unpacks just the 10.5 SDK, without installing Xcode:
+
+```sh
+mkdir -p toolchain/sysroot/tmp
+hdiutil attach -readonly -nobrowse -mountpoint toolchain/sysroot/tmp xcode314_2809_developerdvd.dmg
+(cd toolchain/sysroot && xar -xf tmp/Packages/MacOSX10.5.pkg Payload)
+hdiutil detach toolchain/sysroot/tmp
+(cd toolchain/sysroot && gzip -dc Payload | cpio -idm && mv SDKs/MacOSX10.5.sdk . && rmdir SDKs tmp && rm Payload)
+ls toolchain/sysroot/MacOSX10.5.sdk/usr/lib/crt1.o
+```
+
+The image used here has SHA-256 `9c612cb6809c05956f82012ee47254bfb80082f8277b75ffd90b2a5804fc16ad`.
+
+## 2. Build
+
+Needs CMake, and Homebrew's gmp, mpfr, libmpc and isl.
+
+```sh
+toolchain/build-xtools.sh
+toolchain/build-gcc.sh
+```
+
+## Using it by hand
+
 ```sh
 CC=toolchain/prefix/bin/powerpc-apple-darwin9-gcc
 $CC -std=gnu99 -O2 -mcpu=7450 -maltivec -mmacosx-version-min=10.5 -static-libgcc \
@@ -15,7 +42,7 @@ path inside `prefix/`, which doesn't exist on the iMac.
 | :--- | :--- | :--- |
 | as, ld, ar, ranlib, otool, lipo… | darwin-xtools 1.1.0 (cctools + ld64-253.9 with Iain Sandoe's PPC support) | `build-xtools.sh` |
 | gcc, cc1, libgcc | FSF GCC 14.3.0, `--target=powerpc-apple-darwin9 --with-cpu=7450` | `build-gcc.sh` |
-| sysroot | `MacOSX10.5.sdk` from Xcode 3.1.4 (`Packages/MacOSX10.5.pkg`: xar → gzip → cpio) | not redistributable, so extract it yourself |
+| sysroot | `MacOSX10.5.sdk` from Xcode 3.1.4 (`Packages/MacOSX10.5.pkg`: xar → gzip → cpio) | Apple's; not redistributable (step 1) |
 
 Verified 2026-11-24: `bench/smoke.c` (pthreads, AltiVec, libgcc 64-bit math, CGL/OpenGL on the
 GeForce4 MX) ran correctly on the iMac (Darwin 9.8.0).
