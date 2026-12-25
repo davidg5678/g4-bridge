@@ -108,9 +108,10 @@ what the code assumes and from the hardware specs.
 | Late 2003 17″ iMac G4 (1.25 GHz, GeForce FX 5200 Ultra, 1440×900) | Very likely, no code changes | Same screen and CPU family; a faster CPU and memory bus mean more headroom. Re-measure gamma (`gammaq`) and re-tune. |
 | iMac G5 17″ (1440×900) | Likely | Big-endian, AltiVec, runs Leopard. Rev B and later have ATI GPUs, so check client storage. The cache flush is still correct with the G5's 128-byte lines. |
 | 20″ iMac G4 / G5 (1680×1050) | Needs the resolution change | Otherwise should carry over. |
-| 15″ iMac G4, eMac, iBook G4, PowerBook G4 | Needs the resolution change | Often ATI GPUs (untested). Smaller screens are easier on bandwidth. |
+| Late 2003 15″ iMac G4 (1 GHz, GeForce4 MX 32 MB, 1024×768) | Likely, with the resolution change | A CPU as fast as the tested model's, a faster memory bus (167 MHz) and ~40% fewer pixels. |
+| eMac, iBook G4, PowerBook G4 | Needs the resolution change | Often ATI GPUs (untested). Smaller screens are easier on bandwidth. |
 | Power Mac G4/G5 | Likely, with the resolution change | Often gigabit Ethernet, which removes the ~11.8 MB/s ceiling. |
-| 2002 iMac G4s (700/800 MHz) | Not as is; possible with work | Leopard requires an ≥867 MHz G4, so they'd need Tiger (or an unofficial Leopard install). Expect ~20–30% less CPU, and I believe older, slower SDRAM. Text, scrolling and moves are probably fine; video more like an even 30 fps than 60. The 15″ models are 1024×768 with a GeForce2 MX (untested). |
+| Older iMac G4s (700/800 MHz, 15″ and 17″) | Probably too slow for the full experience; untested | The hardware is the main doubt. The GPU reads the picture straight from memory, and these have AGP 2X (the 1 GHz model has 4X), a 100 MHz memory bus instead of 133, a 20–30% slower CPU, and a GeForce2 MX (15″) or GeForce4 MX (17″) with 32 MB. The 1 GHz model already spends ~63% of its CPU on 480×300 video at 60 fps. The 15″ models' 1024×768 screen has ~40% fewer pixels, so they'd be easier to drive than the 17″. They'd also need Tiger (P4), since Leopard officially requires 867 MHz, and the 15″ needs the resolution change (P1). |
 | G3 Macs (iMac G3, iBook G3) | No | No AltiVec and no Leopard. They would need a non-SIMD Tiger port. |
 | Early Intel Macs on 10.5/10.6 | Possible with a port | Little-endian, so pixels need byte-swapping. 2009–2014 iMacs have Target Display Mode anyway. |
 
@@ -135,3 +136,53 @@ fixed 1.8.
 - The client uses nothing Leopard-only that matters: full-screen CGL, client storage, real-time threads,
   and the event tap all exist in 10.4. `gammaq`'s `CGDisplayCopyColorSpace` is 10.5+.
 - Untested.
+
+## Bigger directions
+
+Ideas only: nothing here has been started or tested.
+
+### Windows and Linux senders (L)
+The iMac client needs no changes: it only sees the UDP protocol in `proto/bridge_proto.h`.
+- **Could carry over:** the frame loop's logic in `host/host.c` (the model of the iMac's screen, scroll and move
+  detection, video detection, flow control), the colour pipeline in `host/aa.c`, and LZ4. `host.c` calls macOS
+  APIs in places, so split it first (item 11).
+- **Needs replacing on each system:**
+  - the virtual display
+  - screen capture
+  - system sound capture
+  - JPEG encoding and scaling (libjpeg-turbo could do the encoding everywhere)
+  - the start scripts and menu app
+- **Hardest part:** probably the virtual display. Windows needs an indirect display driver; on Linux it
+  depends on the desktop and on X11 or Wayland. Mirroring an existing 1440×900 screen would be an easier
+  first step.
+
+### Buffered video: an old iMac as an AirPlay-style screen (L)
+Send the iMac any video (a file, a stream, a capture card) instead of a desktop, buffer a few seconds and
+ignore latency. This means the experience of AirPlay, not Apple's protocol: appearing in the AirPlay menu
+would need a separate receiver on the modern computer that passes the video on.
+- **What buffering buys:** today each picture has to arrive and decode just in time. With seconds in hand,
+  slow pictures and network hiccups stop showing, lost packets can be sent again, and sound can be
+  matched to the picture exactly.
+- **Target: 720p (1280×720) at 24–30 fps,** YouTube for example. The G4 still has to keep up on average, and the
+  benchmarks in `bench/RESULTS.md` suggest it can:
+
+  | Picture | Decoding (libjpeg-turbo) | Time per picture at 24 / 30 fps |
+  | :--- | :--- | :--- |
+  | 1280×720 | ~20–21 ms (scaled from the sizes measured) | 42 / 33 ms |
+  | 1440×900 | 27.5 ms (measured) | 42 / 33 ms |
+
+  Decoding took about 20% longer inside the bridge than alone, and the GPU's texture transfer also takes time:
+  at 1440×900 it topped out at 30 pictures/s with no decoding at all. So 720p at 24 fps looks comfortable
+  enough, 30 fps tighter, full resolution borderline, and 60 fps out of reach at these sizes.
+- **What it needs:**
+  - a sender that takes the source (a file, or a video playing on the modern computer) and re-encodes it
+    for the iMac
+  - timestamps on sound and pictures, so the iMac can play them in sync, and resending of lost packets
+  - a buffer of compressed pictures on the iMac: 10 s at 3 MB/s is only 30 MB
+  - pause, seek and stop
+- **Compare with existing players first.** People report 720p H.264 playing on G4s around 1 GHz in CorePlayer or
+  VLC, with results that depend on the file. If a modern Mac converts the video to something light (MPEG-2, or
+  simple H.264) and MPlayer or VLC plays it well on the iMac, that beats a custom JPEG player.
+- **First step:** play the same 720p clip both ways: in MPlayer or VLC, and as a loop of 1280×720 JPEGs from
+  the iMac's memory. See which holds 24 and 30 fps, and which looks better.
+- It has no need for a virtual display, so it could also be the simplest route to Windows and Linux.

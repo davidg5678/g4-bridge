@@ -28,19 +28,47 @@ Input forwarding from the iMac's keyboard and mouse exists, but it's **off by de
 (see [Input](#input-forwarding-off-by-default)).
 
 > **Before you start:**
-> - **Tested on one pair of machines only:** the iMac above and one Apple Silicon MacBook. The screen size
->   is fixed at 1440×900. [ROADMAP.md](ROADMAP.md#portability-other-imacs-and-macs) says what other Macs
->   would need.
 > - **It uses private Apple APIs** (the virtual display, and the audio permission check). A macOS update
 >   can break it.
 > - **The traffic is neither encrypted nor authenticated.** Use a direct cable, not a shared network.
 >   See [Security](#security).
 > - **You build it yourself,** including a cross-compiler and an SDK extracted from Apple's Xcode 3.1.4.
 
+## Compatibility
+
+**Screen size matters most: the old Mac needs a 1440×900 screen,** which means a 17″ iMac. That size is built
+into both programs, and nothing is scaled to fit another one: a bigger screen wouldn't be filled, and a smaller
+one would cut the picture off.
+
+| Old iMac | Screen | Will it work? |
+| :--- | :--- | :--- |
+| **Early 2003 17″ iMac G4, 1 GHz** | 1440×900 | **Yes.** The only one tested |
+| Newer 17″ iMacs: Late 2003 G4 (1.25 GHz), iMac G5 | 1440×900 | Probably, and probably better: same screen, faster hardware |
+| 20″ iMac G4 and G5 | 1680×1050 | **No:** wrong screen size |
+| Late 2003 15″ iMac G4 (1 GHz) | 1024×768 | **Not yet:** fast enough on paper, and a smaller screen is easier to drive, but its size isn't supported |
+| Older iMac G4s, 700–800 MHz (15″ and 17″) | 1024×768 or 1440×900 | **Probably too slow:** weaker graphics connection, memory and processor, and the 1 GHz model is already close to its limits. The 15″ has fewer pixels to drive, which helps |
+| iMac G3, Intel iMacs | various | **No:** different processors |
+
+All of them need Mac OS X 10.5 Leopard. [ROADMAP.md](ROADMAP.md#portability-other-imacs-and-macs) covers more
+models, and what supporting other screen sizes would take.
+
+**The computer sending the picture** has to be an Apple Silicon Mac with macOS 13 or later (14.2 to mute its
+own speakers). Only one MacBook has been tested. Intel Macs, Windows and Linux don't work today.
+
+**Where it could go next** (ideas, not started):
+- **[Buffered video, such as 720p YouTube](ROADMAP.md#buffered-video-an-old-imac-as-an-airplay-style-screen-l):**
+  an old iMac as a kind of AirPlay screen. Give any video feed a few seconds to buffer, forget about latency,
+  and use the time to line up sound and picture. From the decoding benchmarks, 720p at 24–30 fps is probably
+  within reach of the 1 GHz G4. Today's low-latency mode shows full-screen video at about 736×460.
+- **[Windows and Linux senders](ROADMAP.md#windows-and-linux-senders-l):** the iMac only sees a documented UDP
+  protocol, so it doesn't care what sends it. Each system would need its own screen capture, virtual display
+  and sound code.
+
 ---
 
 ## Contents
 
+- [Compatibility](#compatibility)
 - [Quick start](#quick-start)
 - [Hardware and network](#hardware-and-network)
 - [First-time setup](#first-time-setup)
